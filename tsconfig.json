@@ -1,0 +1,9 @@
+{
+  "extends": ["agents/tsconfig"],
+  "compilerOptions": {
+    "strict": true,
+    "types": ["./worker-configuration.d.ts", "node"]
+  },
+  "include": ["src/**/*.ts", "worker-configuration.d.ts"],
+  "exclude": ["node_modules", "tests"]
+}

@@ -1,0 +1,9 @@
+GEMINI_API_KEY="your-gemini-api-key"
+
+# Optional overrides for wrangler.jsonc vars:
+# Default (balanced): gemini-4-hydrogen
+# Paid-tier recommended (higher quality): gemini-4-neon / gemini-4-carbon
+# Ultra-low-cost option: gemini-3.5-flash-lite
+# SOLVER_MODEL="gemini-4-hydrogen"
+# IMPROVER_MODEL="gemini-4-hydrogen"
+# MAX_TOOL_TURNS="12"
