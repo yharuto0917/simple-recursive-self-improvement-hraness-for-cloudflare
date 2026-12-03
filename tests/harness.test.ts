@@ -1,16 +1,4 @@
 import { describe, expect, it } from "vitest";
-import {
-  HARNESS_LIMITS,
-  RUNTIME_CONFIG_LIMITS,
-  VALID_TOOL_NAMES,
-  applyPatchAndValidate,
-  createInitialHarness,
-  diffHarnesses,
-  validateHarness,
-  validateRuntimeConfigPatch,
-  validateSafeRegex,
-  validateVirtualFilename,
-} from "../src/harness";
 import type {
   AfterToolHook,
   BeforeFinishHook,
@@ -19,6 +7,18 @@ import type {
   HarnessSkill,
   HarnessTree,
   ToolName,
+} from "../src/harness";
+import {
+  applyPatchAndValidate,
+  createInitialHarness,
+  diffHarnesses,
+  HARNESS_LIMITS,
+  RUNTIME_CONFIG_LIMITS,
+  VALID_TOOL_NAMES,
+  validateHarness,
+  validateRuntimeConfigPatch,
+  validateSafeRegex,
+  validateVirtualFilename,
 } from "../src/harness";
 
 function makeBaseTree(overrides?: Partial<HarnessTree>): HarnessTree {
@@ -309,7 +309,8 @@ describe("4. Hooks & ReDoS validation", () => {
         artifact: "reports/summary.json",
         keys: ["status", "findings"],
       },
-      blockReason: "Read inputs and write reports/summary.json with required keys before finishing.",
+      blockReason:
+        "Read inputs and write reports/summary.json with required keys before finishing.",
     };
     expect(validateHarness(makeBaseTree({ hooks: [validMultiToolHook] })).ok).toBe(true);
 
@@ -762,7 +763,10 @@ describe("5. applyPatchAndValidate & diffHarnesses", () => {
 
   it("truncates editsMd explicitly when exceeding 8,000 characters", () => {
     const before = createInitialHarness();
-    const longLines = Array.from({ length: 180 }, (_, idx) => `new-rule-line-${idx}: ${"x".repeat(40)}`).join("\n");
+    const longLines = Array.from(
+      { length: 180 },
+      (_, idx) => `new-rule-line-${idx}: ${"x".repeat(40)}`,
+    ).join("\n");
     const after: HarnessTree = {
       system: longLines,
       skills: {
@@ -799,7 +803,7 @@ describe("5. applyPatchAndValidate & diffHarnesses", () => {
     if (!res.ok) {
       expect(res.issues.some((i) => i.code === "INVALID_SKILL_KEY")).toBe(true);
     }
-    expect(Object.prototype.hasOwnProperty.call(Object.prototype, "description")).toBe(false);
+    expect(Object.hasOwn(Object.prototype, "description")).toBe(false);
     expect(Object.getPrototypeOf(base.skills)).toBe(Object.prototype);
     expect(Object.keys(base.skills)).toEqual([]);
   });
@@ -934,16 +938,10 @@ describe("7. Runtime config patch validation (validateRuntimeConfigPatch)", () =
   });
 
   it("respects requireNonEmpty option for empty object {}", () => {
-    const rejected = validateRuntimeConfigPatch(
-      {},
-      { allowNull: true, requireNonEmpty: true },
-    );
+    const rejected = validateRuntimeConfigPatch({}, { allowNull: true, requireNonEmpty: true });
     expect(rejected.ok).toBe(false);
 
-    const accepted = validateRuntimeConfigPatch(
-      {},
-      { allowNull: false, requireNonEmpty: false },
-    );
+    const accepted = validateRuntimeConfigPatch({}, { allowNull: false, requireNonEmpty: false });
     expect(accepted).toEqual({ ok: true, patch: {} });
   });
 
@@ -1000,7 +998,16 @@ describe("7. Runtime config patch validation (validateRuntimeConfigPatch)", () =
       ).toBe(false);
     }
 
-    const badTurns: readonly unknown[] = [0, -1, 31, 1.5, "12", Number.NaN, Number.POSITIVE_INFINITY, true];
+    const badTurns: readonly unknown[] = [
+      0,
+      -1,
+      31,
+      1.5,
+      "12",
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      true,
+    ];
     for (const badTurn of badTurns) {
       expect(
         validateRuntimeConfigPatch(

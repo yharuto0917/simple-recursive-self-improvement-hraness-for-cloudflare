@@ -196,6 +196,7 @@ export interface HarnessDiff {
 }
 
 const VIRTUAL_FILENAME_REGEX = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: Intentionally detects ASCII control characters in virtual filenames.
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
 const BRACE_QUANTIFIER_REGEX = /^\{(\d+)(?:,(\d*))?\}/;
 const NAMED_CAPTURE_GROUP_REGEX = /^\(\?<[A-Za-z_$][A-Za-z0-9_$]*>/;
@@ -239,7 +240,7 @@ function getOwnSkill(
   skills: Readonly<Record<string, HarnessSkill>>,
   key: string,
 ): HarnessSkill | undefined {
-  return Object.prototype.hasOwnProperty.call(skills, key) ? skills[key] : undefined;
+  return Object.hasOwn(skills, key) ? skills[key] : undefined;
 }
 
 function setOwnProperty<T>(record: Record<string, T>, key: string, value: T): void {
@@ -252,7 +253,7 @@ function setOwnProperty<T>(record: Record<string, T>, key: string, value: T): vo
 }
 
 function deleteOwnProperty<T>(record: Record<string, T>, key: string): void {
-  if (Object.prototype.hasOwnProperty.call(record, key)) {
+  if (Object.hasOwn(record, key)) {
     delete record[key];
   }
 }
@@ -269,7 +270,9 @@ function validateModelField(
   fieldName: "solverModel" | "improverModel",
   value: unknown,
   allowNull: boolean,
-): { readonly ok: true; readonly value: string | null } | { readonly ok: false; readonly message: string } {
+):
+  | { readonly ok: true; readonly value: string | null }
+  | { readonly ok: false; readonly message: string } {
   if (value === null) {
     if (allowNull) {
       return { ok: true, value: null };
@@ -350,7 +353,7 @@ export function validateRuntimeConfigPatch(
   let maxToolTurns: number | null | undefined;
   let hasMaxToolTurns = false;
 
-  if (Object.prototype.hasOwnProperty.call(raw, "solverModel")) {
+  if (Object.hasOwn(raw, "solverModel")) {
     const res = validateModelField("solverModel", raw.solverModel, options.allowNull);
     if (!res.ok) {
       return res;
@@ -359,7 +362,7 @@ export function validateRuntimeConfigPatch(
     hasSolverModel = true;
   }
 
-  if (Object.prototype.hasOwnProperty.call(raw, "improverModel")) {
+  if (Object.hasOwn(raw, "improverModel")) {
     const res = validateModelField("improverModel", raw.improverModel, options.allowNull);
     if (!res.ok) {
       return res;
@@ -368,7 +371,7 @@ export function validateRuntimeConfigPatch(
     hasImproverModel = true;
   }
 
-  if (Object.prototype.hasOwnProperty.call(raw, "maxToolTurns")) {
+  if (Object.hasOwn(raw, "maxToolTurns")) {
     const value = raw.maxToolTurns;
     if (value === null) {
       if (!options.allowNull) {
@@ -691,8 +694,7 @@ export function validateSafeRegex(pattern: string): SafeRegexValidationResult {
         const minText = braceMatch[1];
         const maxText = braceMatch[2];
         const minVal = minText !== undefined ? Number(minText) : 0;
-        const maxVal =
-          maxText !== undefined && maxText.length > 0 ? Number(maxText) : undefined;
+        const maxVal = maxText !== undefined && maxText.length > 0 ? Number(maxText) : undefined;
 
         if (
           minVal > MAX_REGEX_QUANTIFIER_BOUND ||
@@ -962,9 +964,7 @@ export function validateHarness(tree: HarnessTree): HarnessValidationResult {
     totalSkillChars += skill.description.length + skill.body.length;
 
     if (isValidKey) {
-      const triggerRegex = new RegExp(
-        `(?<![a-z0-9_-])${escapeRegex(key)}(?![a-z0-9_-])`,
-      );
+      const triggerRegex = new RegExp(`(?<![a-z0-9_-])${escapeRegex(key)}(?![a-z0-9_-])`);
       if (!triggerRegex.test(tree.system)) {
         issues.push({
           code: "UNTRIGGERED_SKILL",
@@ -1079,9 +1079,7 @@ function cloneHook(hook: DeclarativeHook): DeclarativeHook {
   };
 }
 
-function cloneSkills(
-  skills: Readonly<Record<string, HarnessSkill>>,
-): Record<string, HarnessSkill> {
+function cloneSkills(skills: Readonly<Record<string, HarnessSkill>>): Record<string, HarnessSkill> {
   const result: Record<string, HarnessSkill> = {};
   for (const key of Object.keys(skills)) {
     const skill = getOwnSkill(skills, key);
@@ -1205,11 +1203,7 @@ function buildHookFromPatchOp(
       valid = false;
     }
 
-    if (
-      op.toolName !== undefined &&
-      op.toolName !== null &&
-      typeof op.toolName !== "string"
-    ) {
+    if (op.toolName !== undefined && op.toolName !== null && typeof op.toolName !== "string") {
       patchIssues.push({
         code: "INVALID_PATCH_OP",
         path: `${opPath}.toolName`,
@@ -1243,10 +1237,7 @@ function buildHookFromPatchOp(
   return null;
 }
 
-export function applyPatchAndValidate(
-  base: HarnessTree,
-  patch: HarnessPatch,
-): ApplyPatchResult {
+export function applyPatchAndValidate(base: HarnessTree, patch: HarnessPatch): ApplyPatchResult {
   const patchIssues: HarnessValidationIssue[] = [];
 
   let nextSystem = base.system;
@@ -1408,8 +1399,7 @@ function computeLineOps(
   let suffix = 0;
   while (
     suffix < minLen - prefix &&
-    beforeLines[beforeLines.length - 1 - suffix] ===
-      afterLines[afterLines.length - 1 - suffix]
+    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
   ) {
     suffix += 1;
   }
@@ -1454,7 +1444,7 @@ function computeLineOps(
         } else {
           const down = dp[(i + 1) * stride + j] ?? 0;
           const right = dp[i * stride + (j + 1)] ?? 0;
-          dp[i * stride + j] = down >= right ? down : right;
+          dp[i * stride + j] = Math.max(down, right);
         }
       }
     }
@@ -1506,7 +1496,10 @@ function computeLineOps(
   return ops;
 }
 
-function formatUnifiedLineDiff(beforeText: string, afterText: string): {
+function formatUnifiedLineDiff(
+  beforeText: string,
+  afterText: string,
+): {
   readonly diff: string;
   readonly addedLines: number;
   readonly removedLines: number;
@@ -1695,10 +1688,7 @@ export function diffHarnesses(before: HarnessTree, after: HarnessTree): HarnessD
   const changes: HarnessChange[] = [];
 
   if (before.system !== after.system) {
-    const { diff, addedLines, removedLines } = formatUnifiedLineDiff(
-      before.system,
-      after.system,
-    );
+    const { diff, addedLines, removedLines } = formatUnifiedLineDiff(before.system, after.system);
     changes.push({
       changeId: "system",
       kind: "modified",

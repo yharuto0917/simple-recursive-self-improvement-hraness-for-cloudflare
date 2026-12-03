@@ -7,11 +7,13 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "cf-typegen": "wrangler types",
+    "lint": "biome check .",
+    "format": "biome format --write .",
     "typecheck": "wrangler types && tsc --noEmit && tsc -p tests/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:workers": "vitest run --project workers",
-    "check": "npm run typecheck && npm run test"
+    "check": "npm run lint && npm run typecheck && npm run test"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -19,6 +21,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
     "@cloudflare/vitest-plugin": "^1.10.2",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0",

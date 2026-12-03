@@ -1,9 +1,5 @@
 import { Agent } from "agents";
-import {
-  AgentWorkflow,
-  type AgentWorkflowEvent,
-  type AgentWorkflowStep,
-} from "agents/workflows";
+import { AgentWorkflow, type AgentWorkflowEvent, type AgentWorkflowStep } from "agents/workflows";
 
 export class DomainHarnessAgent extends Agent<Env> {}
 
