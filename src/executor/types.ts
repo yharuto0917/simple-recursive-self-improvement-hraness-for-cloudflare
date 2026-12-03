@@ -1,6 +1,6 @@
 import type { Content } from "@google/genai";
 import type { HarnessTree, ToolName } from "../harness";
-import type { LlmClient, TokenUsageSummary } from "../llm";
+import type { LlmClient, TokenUsage, TokenUsageSummary } from "../llm";
 
 export type RolloutStatus =
   | "submitted"
@@ -33,6 +33,7 @@ export interface RunRolloutParams {
   readonly task: string;
   readonly inputs?: Readonly<Record<string, string>>;
   readonly model: string;
+  readonly compactionModel?: string;
   readonly maxToolTurns?: number;
   readonly temperature?: number;
 }
@@ -69,6 +70,8 @@ export const EXECUTOR_LIMITS = Object.freeze({
 
 export type CompactionPhase = "none" | "phase_a" | "phase_b";
 
+export type CompactionSummarySource = "none" | "deterministic" | "llm";
+
 export interface CompactionLimits {
   readonly compactionTriggerChars?: number;
   readonly preserveHeadContents?: number;
@@ -86,6 +89,19 @@ export interface CompactShortTermMemoryResult {
   readonly charsAfter: number;
   readonly savedChars: number;
   readonly compactionCount: number;
+}
+
+export interface CompactShortTermMemoryWithLlmParams {
+  readonly contents: readonly Content[];
+  readonly compactionCount: number;
+  readonly llm: LlmClient;
+  readonly model: string;
+  readonly limits?: CompactionLimits;
+}
+
+export interface CompactShortTermMemoryWithLlmResult extends CompactShortTermMemoryResult {
+  readonly llmUsage?: TokenUsage;
+  readonly summarySource: CompactionSummarySource;
 }
 
 export interface InputEntry {

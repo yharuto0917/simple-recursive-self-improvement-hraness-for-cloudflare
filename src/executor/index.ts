@@ -6,7 +6,7 @@ import {
   type ToolName,
 } from "../harness";
 import { type LlmToolTurnRequest, summarizeTokenUsages, type TokenUsage } from "../llm";
-import { compactShortTermMemoryIfNeeded } from "./compaction";
+import { compactShortTermMemoryWithLlm } from "./compaction";
 import {
   buildArtifactsRecord,
   buildInitialUserContent,
@@ -34,12 +34,15 @@ import {
   type TrajectoryEvent,
 } from "./types";
 
-export { compactShortTermMemoryIfNeeded } from "./compaction";
+export { compactShortTermMemoryIfNeeded, compactShortTermMemoryWithLlm } from "./compaction";
 export { EXECUTOR_FUNCTION_DECLARATIONS } from "./tools";
 export type {
   CompactionLimits,
   CompactionPhase,
+  CompactionSummarySource,
   CompactShortTermMemoryResult,
+  CompactShortTermMemoryWithLlmParams,
+  CompactShortTermMemoryWithLlmResult,
   RolloutMetrics,
   RolloutResult,
   RolloutStatus,
@@ -88,7 +91,15 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
   });
 
   while (turns < maxToolTurns) {
-    const compacted = compactShortTermMemoryIfNeeded(contents, compactionCount);
+    const compacted = await compactShortTermMemoryWithLlm({
+      contents,
+      compactionCount,
+      llm: params.llm,
+      model: params.compactionModel ?? params.model,
+    });
+    if (compacted.llmUsage !== undefined) {
+      tokenUsages.push(compacted.llmUsage);
+    }
     if (compacted.compacted) {
       contents = compacted.contents;
       compactionCount = compacted.compactionCount;
