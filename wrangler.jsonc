@@ -1,0 +1,49 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "harness-squared-cf",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "vars": {
+    "SOLVER_MODEL": "gemini-4-hydrogen",
+    "IMPROVER_MODEL": "gemini-4-hydrogen",
+    "MAX_TOOL_TURNS": "12",
+    "RUN_LEASE_TIMEOUT_SECONDS": "900"
+  },
+  "secrets": {
+    "required": ["GEMINI_API_KEY"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DOMAIN_HARNESS_AGENT",
+        "class_name": "DomainHarnessAgent"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DomainHarnessAgent"]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "harness-workflow",
+      "binding": "HARNESS_WORKFLOW",
+      "class_name": "HarnessWorkflow"
+    }
+  ]
+}

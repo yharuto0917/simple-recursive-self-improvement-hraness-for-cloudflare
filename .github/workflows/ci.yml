@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  workers-ts:
+    name: Workers & TypeScript
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint & Format
+        run: npm run lint
+
+      - name: Typegen & Typecheck
+        run: npm run typecheck
+
+      - name: Unit Tests
+        run: npm run test:unit
+
+      - name: Workers Integration Tests
+        run: npm run test:workers
+
+  go-cli:
+    name: Go CLI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        if: hashFiles('cli/go.mod') != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cli/go.mod
+          cache: ${{ hashFiles('cli/go.sum') != '' }}
+          cache-dependency-path: cli/go.sum
+
+      - name: Check Go formatting
+        if: hashFiles('cli/go.mod') != ''
+        working-directory: cli
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Go vet
+        if: hashFiles('cli/go.mod') != ''
+        working-directory: cli
+        run: go vet ./...
+
+      - name: Go tests
+        if: hashFiles('cli/go.mod') != ''
+        working-directory: cli
+        run: go test -race -count=1 ./...
+
+      - name: Go build
+        if: hashFiles('cli/go.mod') != ''
+        working-directory: cli
+        run: go build -o bin/h2 ./cmd/h2
+
+      - name: Skip Go CLI checks (not implemented yet)
+        if: hashFiles('cli/go.mod') == ''
+        run: |
+          echo "Skipping Go CLI checks: cli/go.mod is not present yet."
