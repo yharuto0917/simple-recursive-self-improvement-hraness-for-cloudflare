@@ -1,13 +1,6 @@
-import {
-  env,
-  evictDurableObject,
-  introspectWorkflow,
-  runDurableObjectAlarm,
-  runInDurableObject,
-  SELF,
-} from "cloudflare:test";
+import { env, evictDurableObject, introspectWorkflow, runInDurableObject } from "cloudflare:test";
 import { getAgentByName } from "agents";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   CommitRunResultPayload,
   DomainConfigResponse,
@@ -19,13 +12,7 @@ import type {
   RunDetailResponse,
   RunSummary,
 } from "../src/agent";
-import type { RolloutResult } from "../src/executor";
-import {
-  createInitialHarness,
-  diffHarnesses,
-  type HarnessTree,
-  validateHarness,
-} from "../src/harness";
+import { createInitialHarness, diffHarnesses } from "../src/harness";
 import type {
   ComposeResult,
   LibraryEntryInput,
@@ -36,304 +23,40 @@ import type {
 import {
   combineRunTokenUsage,
   createEmptyRunTokenUsage,
+  createEmptyTokenUsageSummary,
   mergeTokenUsageSummaries,
-  type TokenUsageSummary,
 } from "../src/llm";
+import { createSkippedComposeResult, WORKFLOW_STEP_NAMES } from "../src/workflow";
+import {
+  createDeferredGate,
+  expectedKeepBaseRunTokenUsage,
+  installKeepBaseGeminiMock,
+} from "./helpers/gemini-fetch-mock";
+import {
+  type ApiErrorResponse,
+  cancelAllSchedules,
+  fetchJson,
+  getDomainStub,
+  getSchedulePayloadRunId,
+  ISO_UTC_REGEX,
+  listScheduleSnapshots,
+  makeCandidateV2Harness,
+  makeRolloutResult,
+  makeTokenUsageSummary,
+  NON_EXISTENT_RUN_ID,
+  patchJson,
+  postJson,
+  postRaw,
+  RUN_ID_REGEX,
+  readRawRunRow,
+  triggerScheduledJob,
+  uniqueDomain,
+  waitForRunTerminal,
+} from "./helpers/workers-test-client";
 
-interface ApiErrorResponse {
-  readonly error: {
-    readonly code: string;
-    readonly message: string;
-  };
-}
-
-const BASE_URL = "http://example.com";
-const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
-const RUN_ID_REGEX = /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ISO_UTC_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const NON_EXISTENT_RUN_ID = "run_00000000-0000-4000-8000-000000000000";
-
-let domainSeq = 0;
-
-function uniqueDomain(prefix: string): string {
-  domainSeq += 1;
-  return `${prefix}-${domainSeq}-${crypto.randomUUID().slice(0, 8)}`;
-}
-
-async function fetchJson<T>(
-  path: string,
-  init?: RequestInit,
-): Promise<{ readonly res: Response; readonly body: T }> {
-  const res = await SELF.fetch(`${BASE_URL}${path}`, init);
-  expect(res.headers.get("content-type")).toBe(JSON_CONTENT_TYPE);
-  const body = (await res.json()) as T;
-  return { res, body };
-}
-
-function postJson<T>(
-  path: string,
-  payload: unknown,
-): Promise<{ readonly res: Response; readonly body: T }> {
-  return fetchJson<T>(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-function patchJson<T>(
-  path: string,
-  payload: unknown,
-): Promise<{ readonly res: Response; readonly body: T }> {
-  return fetchJson<T>(path, {
-    method: "PATCH",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-function postRaw<T>(
-  path: string,
-  rawBody: string,
-  method: "POST" | "PATCH" = "POST",
-): Promise<{ readonly res: Response; readonly body: T }> {
-  return fetchJson<T>(path, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: rawBody,
-  });
-}
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-async function waitForRunTerminal(
-  domain: string,
-  runId: string,
-  options?: {
-    readonly expectedStatus?: "completed" | "failed";
-    readonly includeSteps?: boolean;
-    readonly timeoutMs?: number;
-  },
-): Promise<RunDetailResponse> {
-  const timeoutMs = options?.timeoutMs ?? 15_000;
-  const query = options?.includeSteps === true ? "?includeSteps=true" : "";
-  const deadline = Date.now() + timeoutMs;
-  let lastRun: RunDetailResponse | null = null;
-
-  while (Date.now() < deadline) {
-    const { res, body } = await fetchJson<RunDetailResponse>(
-      `/domains/${domain}/runs/${runId}${query}`,
-    );
-    expect(res.status).toBe(200);
-    lastRun = body;
-    if (body.status === "completed" || body.status === "failed") {
-      if (options?.expectedStatus !== undefined) {
-        expect(body.status).toBe(options.expectedStatus);
-      }
-      return body;
-    }
-    await sleep(25);
-  }
-
-  throw new Error(
-    `Timed out waiting for run "${runId}" in domain "${domain}" to reach terminal state (last status: ${lastRun?.status ?? "none"}).`,
-  );
-}
-
-interface ScheduleSnapshot {
-  readonly id: string;
-  readonly callback: string;
-  readonly payload: unknown;
-}
-
-interface RawRunRow {
-  readonly run_id: string;
-  readonly status: string;
-  readonly workflow_id: string | null;
-  readonly base_harness_version: number | null;
-  readonly started_at: string | null;
-  readonly lease_expires_at: number | null;
-  readonly dispatch_attempts: number;
-  readonly error_message: string | null;
-  readonly completed_at: string | null;
-}
-
-function getDomainStub(domain: string): DurableObjectStub<DomainHarnessAgent> {
-  return env.DOMAIN_HARNESS_AGENT.get(env.DOMAIN_HARNESS_AGENT.idFromName(domain));
-}
-
-function getSchedulePayloadRunId(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-    return undefined;
-  }
-  const value = (payload as Record<string, unknown>).runId;
-  return typeof value === "string" ? value : undefined;
-}
-
-async function listScheduleSnapshots(
-  stub: DurableObjectStub<DomainHarnessAgent>,
-): Promise<readonly ScheduleSnapshot[]> {
-  return await runInDurableObject(stub, async (instance) => {
-    const schedules = await instance.listSchedules();
-    return schedules.map((s) => ({
-      id: s.id,
-      callback: String(s.callback),
-      payload: s.payload,
-    }));
-  });
-}
-
-async function cancelAllSchedules(stub: DurableObjectStub<DomainHarnessAgent>): Promise<void> {
-  await runInDurableObject(stub, async (instance) => {
-    const schedules = await instance.listSchedules();
-    for (const schedule of schedules) {
-      await instance.cancelSchedule(schedule.id);
-    }
-  });
-}
-
-async function triggerScheduledJob(
-  stub: DurableObjectStub<DomainHarnessAgent>,
-  scheduleId: string,
-): Promise<boolean> {
-  await runInDurableObject(stub, async (_instance, state) => {
-    const pastMs = Date.now() - 1_000;
-    state.storage.sql.exec("UPDATE cf_agents_jobs SET time = ? WHERE id = ?", pastMs, scheduleId);
-    const existingAlarm = await state.storage.getAlarm();
-    if (existingAlarm === null) {
-      await state.storage.setAlarm(pastMs);
-    }
-  });
-  return await runDurableObjectAlarm(stub);
-}
-
-async function readRawRunRow(
-  stub: DurableObjectStub<DomainHarnessAgent>,
-  runId: string,
-): Promise<RawRunRow | null> {
-  return await runInDurableObject(stub, (_instance, state) => {
-    const rows = state.storage.sql
-      .exec(
-        `SELECT
-          run_id,
-          status,
-          workflow_id,
-          base_harness_version,
-          started_at,
-          lease_expires_at,
-          dispatch_attempts,
-          error_message,
-          completed_at
-        FROM runs
-        WHERE run_id = ?
-        LIMIT 1`,
-        runId,
-      )
-      .toArray();
-    const row = rows[0];
-    if (row === undefined) {
-      return null;
-    }
-    return {
-      run_id: String(row.run_id),
-      status: String(row.status),
-      workflow_id: row.workflow_id === null ? null : String(row.workflow_id),
-      base_harness_version:
-        row.base_harness_version === null ? null : Number(row.base_harness_version),
-      started_at: row.started_at === null ? null : String(row.started_at),
-      lease_expires_at: row.lease_expires_at === null ? null : Number(row.lease_expires_at),
-      dispatch_attempts: Number(row.dispatch_attempts),
-      error_message: row.error_message === null ? null : String(row.error_message),
-      completed_at: row.completed_at === null ? null : String(row.completed_at),
-    };
-  });
-}
-
-function makeTokenUsageSummary(input: {
-  readonly promptTokens: number;
-  readonly cachedContentTokens: number;
-  readonly outputTokens: number;
-  readonly thoughtTokens: number;
-  readonly llmCalls: number;
-  readonly cacheHitCalls: number;
-}): TokenUsageSummary {
-  const uncachedPromptTokens = Math.max(0, input.promptTokens - input.cachedContentTokens);
-  const totalTokens = input.promptTokens + input.outputTokens + input.thoughtTokens;
-  const cacheHitRate =
-    input.promptTokens > 0
-      ? Math.round(Math.min(1, input.cachedContentTokens / input.promptTokens) * 10_000) / 10_000
-      : 0;
-
-  return {
-    promptTokens: input.promptTokens,
-    cachedContentTokens: input.cachedContentTokens,
-    outputTokens: input.outputTokens,
-    thoughtTokens: input.thoughtTokens,
-    uncachedPromptTokens,
-    totalTokens,
-    cacheHitRate,
-    llmCalls: input.llmCalls,
-    cacheHitCalls: input.cacheHitCalls,
-  };
-}
-
-function makeRolloutResult(
-  summary: string,
-  tokenUsage: TokenUsageSummary,
-  artifacts: Readonly<Record<string, string>> = { "output.md": summary },
-): RolloutResult {
-  return {
-    status: "submitted",
-    submitted: true,
-    finalSummary: summary,
-    artifacts,
-    trajectory: `[assistant] ${summary}`,
-    metrics: {
-      turns: tokenUsage.llmCalls,
-      toolCalls: 2,
-      toolErrors: 0,
-      hookBlocks: 0,
-      loadedSkills: [],
-      compactionCount: 0,
-      tokenUsage,
-    },
-  };
-}
-
-function makeCandidateV2Harness(base: HarnessTree): HarnessTree {
-  const skillKey = "verify-json-output";
-  const candidate: HarnessTree = {
-    system: base.system.replace(
-      "## Available Skills\n(none yet)",
-      `## Available Skills\n- \`${skillKey}\`: Validate JSON deliverable keys before calling submit_deliverable.`,
-    ),
-    skills: {
-      [skillKey]: {
-        description: "Checklist for validating JSON deliverables before submission.",
-        body: "Always verify that output.json parses cleanly and includes every required key before calling submit_deliverable.",
-      },
-    },
-    hooks: [
-      {
-        id: "require-output-json",
-        event: "beforeFinish",
-        requireArtifactNames: ["output.json"],
-        blockReason: "Write output.json before calling submit_deliverable.",
-      },
-    ],
-  };
-
-  const validation = validateHarness(candidate);
-  if (!validation.ok) {
-    throw new Error(`Invalid test v2 harness: ${JSON.stringify(validation.issues)}`);
-  }
-
-  return candidate;
-}
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("1. HTTP 7 endpoints contract and validation errors", () => {
   it("seeds v1 on GET /harness and validates limit/includeHarness query parameters", async () => {
@@ -579,6 +302,8 @@ describe("1. HTTP 7 endpoints contract and validation errors", () => {
   it("handles POST /tasks, GET /runs (descending, lightweight, limit), and GET /runs/:runId (?includeSteps)", async () => {
     const domain = uniqueDomain("runs-api");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using _geminiMock = installKeepBaseGeminiMock();
+    const expectedUsage = expectedKeepBaseRunTokenUsage();
 
     const emptyRuns = await fetchJson<ListRunsResponse>(`/domains/${domain}/runs`);
     expect(emptyRuns.res.status).toBe(200);
@@ -649,7 +374,7 @@ describe("1. HTTP 7 endpoints contract and validation errors", () => {
         improverModel: "gemini-4-hydrogen",
         maxToolTurns: 12,
       });
-      expect(summary.tokenUsage).toEqual(createEmptyRunTokenUsage());
+      expect(summary.tokenUsage).toEqual(expectedUsage);
       expect(summary.timestamps.createdAt).toMatch(ISO_UTC_REGEX);
       expect(summary.timestamps.startedAt).toMatch(ISO_UTC_REGEX);
       expect(summary.timestamps.completedAt).toMatch(ISO_UTC_REGEX);
@@ -684,7 +409,7 @@ describe("1. HTTP 7 endpoints contract and validation errors", () => {
     expect(detailDefault.body.adopted).toBe(false);
     expect(detailDefault.body.libraryAction).toBe("NO_ENTRY");
     expect(detailDefault.body.effectiveConfig).toEqual(post1.body.effectiveConfig);
-    expect(detailDefault.body.tokenUsage).toEqual(createEmptyRunTokenUsage());
+    expect(detailDefault.body.tokenUsage).toEqual(expectedUsage);
     expect(detailDefault.body.deliverable).not.toBeNull();
     expect(detailDefault.body.reflection).toBeNull();
     expect("steps" in detailDefault.body).toBe(false);
@@ -700,10 +425,14 @@ describe("1. HTTP 7 endpoints contract and validation errors", () => {
     );
     expect(detailWithSteps.res.status).toBe(200);
     expect(detailWithSteps.body.steps).toBeDefined();
-    expect(detailWithSteps.body.steps).toHaveLength(1);
-    expect(detailWithSteps.body.steps?.[0]?.stepName).toBe("base-rollout");
-    expect(detailWithSteps.body.steps?.[0]?.createdAt).toMatch(ISO_UTC_REGEX);
-    expect(detailWithSteps.body.deliverable).toEqual(detailWithSteps.body.steps?.[0]?.payload);
+    const stepNames = (detailWithSteps.body.steps ?? []).map((s) => s.stepName).sort();
+    expect(stepNames).toEqual(["base-rollout", "compose", "propose-dom", "propose-inv"]);
+    for (const stepRecord of detailWithSteps.body.steps ?? []) {
+      expect(stepRecord.createdAt).toMatch(ISO_UTC_REGEX);
+    }
+    const baseStep = detailWithSteps.body.steps?.find((s) => s.stepName === "base-rollout");
+    expect(baseStep).toBeDefined();
+    expect(detailWithSteps.body.deliverable).toEqual(baseStep?.payload);
 
     // Invalid includeSteps, invalid runId, missing runId
     const badIncludeSteps = await fetchJson<ApiErrorResponse>(
@@ -854,6 +583,7 @@ describe("2. Config 3-tier precedence and queued run immutability", () => {
   it("resolves env defaults < PATCH /config < POST /tasks config", async () => {
     const domain = uniqueDomain("config-precedence");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using _geminiMock = installKeepBaseGeminiMock();
 
     // Tier 1: env defaults only
     const run1Post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
@@ -922,9 +652,7 @@ describe("2. Config 3-tier precedence and queued run immutability", () => {
   it("keeps queued run effectiveConfig immutable when PATCH /config changes before dispatch", async () => {
     const domain = uniqueDomain("config-immutability");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const initialConfig = {
       solverModel: "gemini-4-neon",
@@ -937,7 +665,7 @@ describe("2. Config 3-tier precedence and queued run immutability", () => {
     );
     expect(patchBefore.res.status).toBe(200);
 
-    // Enqueue run1 (immediately running and held 500ms by retry delay)
+    // Enqueue run1 (immediately running and held at the first Gemini call gate)
     const run1Post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "immut-run-1",
       prompt: "First run holding the domain lock",
@@ -946,6 +674,8 @@ describe("2. Config 3-tier precedence and queued run immutability", () => {
     expect(run1Post.body.status).toBe("running");
     expect(run1Post.body.queuePosition).toBe(0);
     expect(run1Post.body.effectiveConfig).toEqual(initialConfig);
+
+    await geminiMock.firstGate?.entered;
 
     // Enqueue run2 while run1 is running -> deterministically queued
     const run2Post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
@@ -977,7 +707,8 @@ describe("2. Config 3-tier precedence and queued run immutability", () => {
     expect(run2WhileQueued.body.status).toBe("queued");
     expect(run2WhileQueued.body.effectiveConfig).toEqual(initialConfig);
 
-    // Wait for run1 and run2 to complete
+    // Release run1 and wait for run1 and run2 to complete
+    geminiMock.firstGate?.release();
     const run1Done = await waitForRunTerminal(domain, run1Post.body.runId, {
       expectedStatus: "completed",
     });
@@ -1010,10 +741,39 @@ describe("3. DO SQLite persistence, idempotent token aggregation, and eviction r
   it("aggregates Solver/Improver token usage idempotently and survives DO eviction after v2 adoption + library + config", async () => {
     const domain = uniqueDomain("sqlite-eviction");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    // Bypass stub workflow RPC side effects so this test drives saveRunStep and commitRunResult deterministically
+    using geminiMock = installKeepBaseGeminiMock();
+
+    const v1Harness = createInitialHarness();
+    const emptyDiff = diffHarnesses(v1Harness, v1Harness);
+    const bypassedRollout = makeRolloutResult(
+      "Bypassed rollout",
+      createEmptyTokenUsageSummary(),
+      {},
+    );
+    const bypassedInvPropose: ProposeResult = {
+      role: "INV",
+      hypothesis: "Bypassed INV proposal.",
+      harness: v1Harness,
+      diff: emptyDiff,
+      attempts: 0,
+      fallbackUsed: false,
+      validationIssues: [],
+      tokenUsage: createEmptyTokenUsageSummary(),
+    };
+    const bypassedDomPropose: ProposeResult = {
+      ...bypassedInvPropose,
+      role: "DOM",
+      hypothesis: "Bypassed DOM proposal.",
+    };
+    const bypassedCompose = createSkippedComposeResult(v1Harness);
+
+    // Bypass workflow RPC side effects so this test drives saveRunStep and commitRunResult deterministically
     await introspector.modifyAll(async (m) => {
-      await m.mockStepResult({ name: "stub-execute" }, { skipped: true });
-      await m.mockStepResult({ name: "step-6-commit" }, { skipped: true });
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.BASE_ROLLOUT }, bypassedRollout);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.PROPOSE_INV }, bypassedInvPropose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.PROPOSE_DOM }, bypassedDomPropose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMPOSE }, bypassedCompose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMMIT }, { skipped: true });
       await m.mockStepResult({ name: "__agent_reportComplete_0" }, { skipped: true });
     });
 
@@ -1026,10 +786,11 @@ describe("3. DO SQLite persistence, idempotent token aggregation, and eviction r
     expect(post.body.status).toBe("running");
     const runId = post.body.runId;
 
-    // Wait for bypassed stub workflow to finish completely so zero background RPCs race with direct RPC calls
+    // Wait for bypassed workflow to finish completely so zero background RPCs race with direct RPC calls
     const instances = await introspector.get();
     expect(instances).toHaveLength(1);
     await instances[0]?.waitForStatus("complete");
+    expect(geminiMock.requests).toHaveLength(0);
 
     // Before any saveRunStep, tokenUsage must be zero-initialized (never null)
     const unsavedDetail = await fetchJson<RunDetailResponse>(`/domains/${domain}/runs/${runId}`);
@@ -1042,7 +803,6 @@ describe("3. DO SQLite persistence, idempotent token aggregation, and eviction r
     expect(unsavedList.body.runs[0]?.tokenUsage).toEqual(createEmptyRunTokenUsage());
 
     const agent = await getAgentByName(env.DOMAIN_HARNESS_AGENT, domain);
-    const v1Harness = createInitialHarness();
     const v2Harness = makeCandidateV2Harness(v1Harness);
     const v2Diff = diffHarnesses(v1Harness, v2Harness);
 
@@ -1385,9 +1145,7 @@ describe("4. Same-domain strict FIFO serialization (deterministic)", () => {
   it("queues subsequent tasks while run1 holds the lock and transfers deliverable from run_steps", async () => {
     const domain = uniqueDomain("fifo-serial");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "fifo-1",
@@ -1396,6 +1154,8 @@ describe("4. Same-domain strict FIFO serialization (deterministic)", () => {
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
     expect(post1.body.queuePosition).toBe(0);
+
+    await geminiMock.firstGate?.entered;
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "fifo-2",
@@ -1416,6 +1176,8 @@ describe("4. Same-domain strict FIFO serialization (deterministic)", () => {
     // Only run1 should have created a workflow instance so far
     const initialInstances = await introspector.get();
     expect(initialInstances).toHaveLength(1);
+
+    geminiMock.firstGate?.release();
 
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "completed",
@@ -1460,26 +1222,30 @@ describe("4. Same-domain strict FIFO serialization (deterministic)", () => {
 });
 
 describe("5. Non-deadlock recovery on workflow failure and uncommitted completion", () => {
-  it("marks run1 failed on permanent stub-execute error via onWorkflowError and immediately advances run2", async () => {
+  it("marks run1 failed on permanent workflow step error via onWorkflowError and immediately advances run2", async () => {
     const domain = uniqueDomain("error-recovery");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    // Hold attempt 1 on stub-execute so we can attach a permanent failure specifically to run1
     await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+      await m.disableRetryDelays();
     });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "fail-1",
-      prompt: "Task that permanently fails in stub-execute",
+      prompt: "Task that permanently fails in workflow step",
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
     expect(post1.body.queuePosition).toBe(0);
 
+    // Pause run1 inside step-1-base-rollout so we can deterministically attach a permanent failure to run1
+    await geminiMock.firstGate?.entered;
+
     const [instance1] = await introspector.get();
     expect(instance1).toBeDefined();
     await instance1?.modify(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("fatal"), 5);
+      await m.disableRetryDelays();
+      await m.mockStepError({ name: WORKFLOW_STEP_NAMES.COMPOSE }, new Error("fatal"), 5);
     });
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
@@ -1489,6 +1255,8 @@ describe("5. Non-deadlock recovery on workflow failure and uncommitted completio
     expect(post2.res.status).toBe(202);
     expect(post2.body.status).toBe("queued");
     expect(post2.body.queuePosition).toBe(1);
+
+    geminiMock.firstGate?.release();
 
     await instance1?.waitForStatus("errored");
 
@@ -1528,10 +1296,7 @@ describe("5. Non-deadlock recovery on workflow failure and uncommitted completio
   it("fails uncommitted completed workflow via onWorkflowComplete failsafe and advances run2", async () => {
     const domain = uniqueDomain("uncommitted-failsafe");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    // Hold attempt 1 on stub-execute so we can bypass step-6-commit specifically on run1
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "uncommitted-1",
@@ -1541,11 +1306,13 @@ describe("5. Non-deadlock recovery on workflow failure and uncommitted completio
     expect(post1.body.status).toBe("running");
     expect(post1.body.queuePosition).toBe(0);
 
+    await geminiMock.firstGate?.entered;
+
     const [instance1] = await introspector.get();
     expect(instance1).toBeDefined();
     // Miniflare checks `if (replaceResult)` truthiness, so pass a truthy mock result to bypass step-6-commit
     await instance1?.modify(async (m) => {
-      await m.mockStepResult({ name: "step-6-commit" }, { skipped: true });
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMMIT }, { skipped: true });
     });
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
@@ -1555,6 +1322,8 @@ describe("5. Non-deadlock recovery on workflow failure and uncommitted completio
     expect(post2.res.status).toBe(202);
     expect(post2.body.status).toBe("queued");
     expect(post2.body.queuePosition).toBe(1);
+
+    geminiMock.firstGate?.release();
 
     await instance1?.waitForStatus("complete");
 
@@ -1589,9 +1358,30 @@ describe("6. Cross-domain parallel execution", () => {
     const domainA = uniqueDomain("parallel-a");
     const domainB = uniqueDomain("parallel-b");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+
+    const gateA = createDeferredGate();
+    const gateB = createDeferredGate();
+    let gatedA = false;
+    let gatedB = false;
+
+    using geminiMock = installKeepBaseGeminiMock({
+      gatePredicate(req) {
+        if (req.kind !== "tool-turn") {
+          return undefined;
+        }
+        if (req.taskPrompt === "Run in domain A" && !gatedA) {
+          gatedA = true;
+          return gateA;
+        }
+        if (req.taskPrompt === "Run in domain B" && !gatedB) {
+          gatedB = true;
+          return gateB;
+        }
+        return undefined;
+      },
     });
+    geminiMock.trackGate(gateA);
+    geminiMock.trackGate(gateB);
 
     const [postA, postB] = await Promise.all([
       postJson<EnqueueTaskResponse>(`/domains/${domainA}/tasks`, {
@@ -1611,6 +1401,9 @@ describe("6. Cross-domain parallel execution", () => {
     expect(postB.body.status).toBe("running");
     expect(postB.body.queuePosition).toBe(0);
 
+    // Wait until both workflows enter step-1-base-rollout simultaneously
+    await Promise.all([gateA.entered, gateB.entered]);
+
     // Both domains are simultaneously running
     const [statusA, statusB] = await Promise.all([
       fetchJson<RunDetailResponse>(`/domains/${domainA}/runs/${postA.body.runId}`),
@@ -1618,6 +1411,9 @@ describe("6. Cross-domain parallel execution", () => {
     ]);
     expect(statusA.body.status).toBe("running");
     expect(statusB.body.status).toBe("running");
+
+    gateA.release();
+    gateB.release();
 
     const [doneA, doneB] = await Promise.all([
       waitForRunTerminal(domainA, postA.body.runId, { expectedStatus: "completed" }),
@@ -1646,9 +1442,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
   it("fails a lease-expired running run, cancels its watchdog, and immediately advances queued run2", async () => {
     const domain = uniqueDomain("watchdog-lease");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "lease-expired-1",
@@ -1656,6 +1450,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "after-lease-2",
@@ -1674,7 +1470,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     );
     expect(run1Watchdog).toBeDefined();
 
-    // Backdate lease_expires_at while run1 is actively running inside its 500ms retry window
+    // Backdate lease_expires_at while run1 is actively running in step-1-base-rollout
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.sql.exec(
         "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
@@ -1689,6 +1485,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "failed",
     });
+    geminiMock.firstGate?.release();
+
     const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
       expectedStatus: "completed",
       includeSteps: true,
@@ -1722,9 +1520,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
   it("detects externally terminated workflow via reconcileActiveRun, cancels watchdog, and advances run2", async () => {
     const domain = uniqueDomain("watchdog-terminated");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "terminated-1",
@@ -1732,6 +1528,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "after-terminated-2",
@@ -1765,6 +1563,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "failed",
     });
+    geminiMock.firstGate?.release();
+
     const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
       expectedStatus: "completed",
     });
@@ -1794,9 +1594,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
   it("recovers when getWorkflowStatus throws (unknown state) and advances queued run2", async () => {
     const domain = uniqueDomain("watchdog-status-error");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "status-err-1",
@@ -1804,6 +1602,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "after-status-err-2",
@@ -1821,7 +1621,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     );
     expect(run1Watchdog).toBeDefined();
 
-    // Simulate getWorkflowStatus throwing while run1 is actively running in its 500ms retry window
+    // Simulate getWorkflowStatus throwing while run1 is actively running in step-1-base-rollout
     try {
       await runInDurableObject(stub, (instance) => {
         const originalGetStatus: DomainHarnessAgent["getWorkflowStatus"] =
@@ -1845,6 +1645,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "failed",
     });
+    geminiMock.firstGate?.release();
+
     const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
       expectedStatus: "completed",
     });
@@ -1863,9 +1665,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
   it("detects uncommitted complete workflow via reconcileActiveRun when callback is lost and advances run2", async () => {
     const domain = uniqueDomain("watchdog-uncommitted");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "lost-complete-1",
@@ -1874,11 +1674,13 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
 
+    await geminiMock.firstGate?.entered;
+
     // Bypass commit and reportComplete ONLY on run1 to simulate a completed workflow with lost callback
     const [instance1] = await introspector.get();
     expect(instance1).toBeDefined();
     await instance1?.modify(async (m) => {
-      await m.mockStepResult({ name: "step-6-commit" }, { skipped: true });
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMMIT }, { skipped: true });
       await m.mockStepResult({ name: "__agent_reportComplete_0" }, { skipped: true });
     });
 
@@ -1888,6 +1690,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     });
     expect(post2.res.status).toBe(202);
     expect(post2.body.status).toBe("queued");
+
+    geminiMock.firstGate?.release();
 
     await instance1?.waitForStatus("complete");
 
@@ -1929,9 +1733,7 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
   it("ignores stale watchdog targeting another runId and reschedules watchdog for a healthy running run", async () => {
     const domain = uniqueDomain("watchdog-race-and-reschedule");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "healthy-run-1",
@@ -1939,6 +1741,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
 
     const stub = getDomainStub(domain);
 
@@ -2001,7 +1805,8 @@ describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnorma
     expect(watchdogAfter).toBeDefined();
     expect(watchdogAfter?.id).not.toBe(watchdogBefore?.id);
 
-    // Let run1 finish its retry naturally and confirm clean completion + watchdog cleanup
+    // Release gate and confirm clean completion + watchdog cleanup
+    geminiMock.firstGate?.release();
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "completed",
     });
@@ -2025,6 +1830,7 @@ describe("8. Workflow dispatch failure retries (boundary attempts 1, 2) and term
   it("requeues on attempts 1 and 2 with cleared lock columns and surviving retry schedule, then fails on attempt 3 and dispatches run2", async () => {
     const domain = uniqueDomain("dispatch-retry");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using _geminiMock = installKeepBaseGeminiMock();
 
     // Warm DO before installing controlled runWorkflow fault injection
     const warmup = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
@@ -2140,9 +1946,7 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
   it("auto-schedules recovery on cold boot when an expired running run and multiple queued runs survive eviction, then drains in FIFO order", async () => {
     const domain = uniqueDomain("evict-recover-running");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
-    await introspector.modifyAll(async (m) => {
-      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
-    });
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
 
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "evict-run-1",
@@ -2150,6 +1954,8 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
     });
     expect(post1.res.status).toBe(202);
     expect(post1.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
 
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "evict-run-2",
@@ -2200,6 +2006,8 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
     const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "failed",
     });
+    geminiMock.firstGate?.release();
+
     const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
       expectedStatus: "completed",
     });
@@ -2230,6 +2038,7 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
   it("auto-schedules recovery on cold boot when only queued runs survive eviction, then drains them in FIFO order", async () => {
     const domain = uniqueDomain("evict-recover-queued");
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using _geminiMock = installKeepBaseGeminiMock();
 
     const warmup = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
     expect(warmup.res.status).toBe(200);
