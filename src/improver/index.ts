@@ -90,6 +90,7 @@ const SKIPPED_COMPOSE_REASONING =
 
 function buildJsonRequest(params: {
   readonly model: string;
+  readonly prefixContents?: readonly Content[];
   readonly sharedPrefix: string;
   readonly prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
@@ -98,6 +99,9 @@ function buildJsonRequest(params: {
   return {
     model: params.model,
     systemInstruction: SHARED_IMPROVER_SYSTEM_INSTRUCTION,
+    ...(params.prefixContents !== undefined && params.prefixContents.length > 0
+      ? { prefixContents: params.prefixContents }
+      : {}),
     sharedPrefix: params.sharedPrefix,
     prompt: params.prompt,
     responseSchema: params.responseSchema,
@@ -160,6 +164,7 @@ type RetryGenerationOutcome<T> =
 async function runValidatedJsonGeneration<T>(params: {
   readonly llm: LlmClient;
   readonly model: string;
+  readonly inputPrefixContents?: readonly Content[];
   readonly sharedPrefix: string;
   readonly attempt1Prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
@@ -176,6 +181,9 @@ async function runValidatedJsonGeneration<T>(params: {
       params.llm,
       buildJsonRequest({
         model: params.model,
+        ...(params.inputPrefixContents !== undefined
+          ? { prefixContents: params.inputPrefixContents }
+          : {}),
         sharedPrefix: params.sharedPrefix,
         prompt: currentPrompt,
         responseSchema: params.responseSchema,
@@ -446,6 +454,7 @@ async function runValidatedUnifiedToolGeneration<T>(params: {
 async function runValidatedImproverGeneration<T>(params: {
   readonly llm: LlmClient;
   readonly model: string;
+  readonly inputPrefixContents?: readonly Content[];
   readonly sharedPrefix: string;
   readonly attempt1Prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
@@ -470,6 +479,9 @@ async function runValidatedImproverGeneration<T>(params: {
   return runValidatedJsonGeneration({
     llm: params.llm,
     model: params.model,
+    ...(params.inputPrefixContents !== undefined
+      ? { inputPrefixContents: params.inputPrefixContents }
+      : {}),
     sharedPrefix: params.sharedPrefix,
     attempt1Prompt: params.attempt1Prompt,
     responseSchema: params.responseSchema,
@@ -490,6 +502,9 @@ export async function proposeHarness(params: ProposeHarnessParams): Promise<Prop
   const outcome = await runValidatedImproverGeneration<ValidatedProposal>({
     llm: params.llm,
     model: params.model,
+    ...(params.inputPrefixContents !== undefined
+      ? { inputPrefixContents: params.inputPrefixContents }
+      : {}),
     sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: PROPOSE_RESPONSE_SCHEMA,
@@ -593,6 +608,9 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
   const outcome = await runValidatedImproverGeneration<ValidatedComposeSelection>({
     llm: params.llm,
     model: params.model,
+    ...(params.inputPrefixContents !== undefined
+      ? { inputPrefixContents: params.inputPrefixContents }
+      : {}),
     sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: COMPOSE_RESPONSE_SCHEMA,
@@ -717,6 +735,9 @@ export async function reflectOnRollout(params: ReflectOnRolloutParams): Promise<
   const outcome = await runValidatedImproverGeneration({
     llm: params.llm,
     model: params.model,
+    ...(params.inputPrefixContents !== undefined
+      ? { inputPrefixContents: params.inputPrefixContents }
+      : {}),
     sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: REFLECT_RESPONSE_SCHEMA,

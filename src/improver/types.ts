@@ -83,6 +83,8 @@ export interface ProposeHarnessParams {
   readonly role: "INV" | "DOM";
   readonly baseHarness: HarnessTree;
   readonly sharedPrefix: string;
+  /** Leading user/model input file turns for JSON-mode (heterogeneous) calls; ignored when `unifiedPool` is set. */
+  readonly inputPrefixContents?: readonly Content[];
   readonly temperature?: number;
   readonly unifiedPool?: UnifiedImproverPoolConfig;
 }
@@ -92,6 +94,8 @@ export interface ComposeHarnessParams {
   readonly model: string;
   readonly baseHarness: HarnessTree;
   readonly sharedPrefix: string;
+  /** Leading user/model input file turns for JSON-mode (heterogeneous) calls; ignored when `unifiedPool` is set. */
+  readonly inputPrefixContents?: readonly Content[];
   readonly baseRollout?: RolloutResult;
   readonly invResult: ProposeResult;
   readonly invRollout: RolloutResult;
@@ -105,6 +109,8 @@ export interface ReflectOnRolloutParams {
   readonly llm: LlmClient;
   readonly model: string;
   readonly sharedPrefix: string;
+  /** Leading user/model input file turns for JSON-mode (heterogeneous) calls; ignored when `unifiedPool` is set. */
+  readonly inputPrefixContents?: readonly Content[];
   readonly composeResult: ComposeResult;
   readonly baseRollout: RolloutResult;
   readonly finalRollout: RolloutResult;

@@ -2115,4 +2115,105 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
       Date.parse(run2Done.timestamps.startedAt ?? ""),
     );
   });
+
+  it("extends sliding lease_expires_at on workflow step progress and saveRunStep so healthy multi-step runs are not killed by watchdog", async () => {
+    const domain = uniqueDomain("sliding-lease-renewal");
+
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using geminiMock = installKeepBaseGeminiMock({ gateFirstSolverCall: true });
+
+    const post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "sliding-lease-1",
+      prompt: "Verify sliding lease renewal across progress and saveRunStep",
+    });
+    expect(post.res.status).toBe(202);
+    expect(post.body.status).toBe("running");
+
+    await geminiMock.firstGate?.entered;
+
+    const stub = getDomainStub(domain);
+
+    // Simulate an almost-expired lease right before step progress arrives
+    const backdatedLease = Date.now() - 5_000;
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        backdatedLease,
+        post.body.runId,
+      );
+    });
+
+    // 1) onWorkflowProgress must renew lease_expires_at forward
+    const beforeProgressMs = Date.now();
+    await runInDurableObject(stub, async (instance) => {
+      await instance.onWorkflowProgress("harness-workflow", post.body.runId, {
+        step: "propose",
+      });
+    });
+
+    const afterProgressRow = await readRawRunRow(stub, post.body.runId);
+    expect(afterProgressRow?.lease_expires_at).not.toBeNull();
+    expect(afterProgressRow?.lease_expires_at ?? 0).toBeGreaterThan(beforeProgressMs + 1_000_000);
+
+    // 2) Backdate again and verify saveRunStep also renews lease_expires_at
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        backdatedLease,
+        post.body.runId,
+      );
+    });
+
+    const beforeSaveMs = Date.now();
+    await runInDurableObject(stub, async (instance) => {
+      await instance.saveRunStep(post.body.runId, "base-rollout", {
+        status: "submitted",
+        submitted: true,
+        finalSummary: "intermediate",
+        artifacts: {},
+        trajectory: "",
+        metrics: {
+          turns: 1,
+          toolCalls: 1,
+          toolErrors: 0,
+          hookBlocks: 0,
+          loadedSkills: [],
+          compactionCount: 0,
+          tokenUsage: {
+            promptTokens: 10,
+            cachedContentTokens: 0,
+            outputTokens: 5,
+            thoughtTokens: 0,
+            uncachedPromptTokens: 10,
+            totalTokens: 15,
+            cacheHitRate: 0,
+            llmCalls: 1,
+            cacheHitCalls: 0,
+          },
+        },
+      });
+    });
+
+    const afterSaveRow = await readRawRunRow(stub, post.body.runId);
+    expect(afterSaveRow?.lease_expires_at ?? 0).toBeGreaterThan(beforeSaveMs + 1_000_000);
+
+    // Watchdog reconcile must keep the healthy renewed run alive
+    await runInDurableObject(stub, async (instance) => {
+      await instance.reconcileActiveRun({ runId: post.body.runId });
+    });
+    const stillRunning = await fetchJson<RunDetailResponse>(
+      `/domains/${domain}/runs/${post.body.runId}`,
+    );
+    expect(stillRunning.body.status).toBe("running");
+
+    // Release gate and confirm clean completion
+    geminiMock.firstGate?.release();
+    const done = await waitForRunTerminal(domain, post.body.runId, {
+      expectedStatus: "completed",
+    });
+    const instances = await introspector.get();
+    expect(instances).toHaveLength(1);
+    await instances[0]?.waitForStatus("complete");
+    expect(done.status).toBe("completed");
+  });
 });

@@ -20,7 +20,7 @@
     "SOLVER_MODEL": "gemini-4-hydrogen",
     "IMPROVER_MODEL": "gemini-4-hydrogen",
     "MAX_TOOL_TURNS": "12",
-    "RUN_LEASE_TIMEOUT_SECONDS": "900"
+    "RUN_LEASE_TIMEOUT_SECONDS": "1200"
   },
   "secrets": {
     "required": ["GEMINI_API_KEY"]

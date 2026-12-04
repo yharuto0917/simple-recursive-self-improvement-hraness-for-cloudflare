@@ -250,9 +250,18 @@ export class DomainHarnessAgent extends Agent<Env> {
       );
     }
 
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const renewedLeaseExpiresAt = nowMs + resolveLeaseTimeoutMs(this.env);
     this.runInTx((sql) =>
-      upsertRunStepAndAggregateTokens(sql, runId, stepName, payloadJson, nowIso),
+      upsertRunStepAndAggregateTokens(
+        sql,
+        runId,
+        stepName,
+        payloadJson,
+        nowIso,
+        renewedLeaseExpiresAt,
+      ),
     );
   }
 
@@ -339,8 +348,12 @@ export class DomainHarnessAgent extends Agent<Env> {
     }
 
     const step = progress.step;
-    const nowIso = new Date().toISOString();
-    this.runInTx((sql) => updateRunningStepProgress(sql, workflowId, step, nowIso));
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const renewedLeaseExpiresAt = nowMs + resolveLeaseTimeoutMs(this.env);
+    this.runInTx((sql) =>
+      updateRunningStepProgress(sql, workflowId, step, nowIso, renewedLeaseExpiresAt),
+    );
   }
 
   override async onWorkflowComplete(

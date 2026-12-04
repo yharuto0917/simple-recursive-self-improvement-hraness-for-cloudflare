@@ -1,4 +1,4 @@
-import type { RolloutResult } from "../executor";
+import type { InputInlineStatus, RolloutResult } from "../executor";
 import type { ComposeResult, ReflectEvaluation, RunDecision } from "../improver";
 import { LlmApiError } from "../llm";
 import {
@@ -148,6 +148,7 @@ export function projectRolloutForWorkflowState(rollout: RolloutResult): RolloutR
 export function buildRunSharedPrefix(
   ctxState: WorkflowRunContextState,
   baseRollout: RolloutResult,
+  inputInlineStatus?: Readonly<Record<string, InputInlineStatus>>,
 ): string {
   return buildSharedRunContextPrefix({
     baseHarnessVersion: ctxState.baseHarnessVersion,
@@ -156,6 +157,7 @@ export function buildRunSharedPrefix(
     ...(ctxState.filesOmitted
       ? { inputFileLengths: ctxState.inputFileLengths }
       : { inputs: ctxState.input.files }),
+    ...(inputInlineStatus !== undefined ? { inputInlineStatus } : {}),
     library: ctxState.libraryEntries,
     baseRollout,
   });

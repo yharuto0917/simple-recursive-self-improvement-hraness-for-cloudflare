@@ -11,6 +11,7 @@ import {
 import { LlmApiError, LlmJsonParseError, toLlmApiError } from "./errors";
 import {
   type CreateGeminiLlmClientOptions,
+  DEFAULT_GEMINI_CALL_TIMEOUT_MS,
   DEFAULT_GEMINI_RETRY_OPTIONS,
   DEFAULT_GEMINI_RETRY_STATUS_CODES,
   DEFAULT_GEMINI_TIMEOUT_MS,
@@ -44,6 +45,7 @@ export type {
   TokenUsageSummary,
 } from "./types";
 export {
+  DEFAULT_GEMINI_CALL_TIMEOUT_MS,
   DEFAULT_GEMINI_RETRY_OPTIONS,
   DEFAULT_GEMINI_RETRY_STATUS_CODES,
   DEFAULT_GEMINI_TIMEOUT_MS,
@@ -88,6 +90,55 @@ function extractFunctionCallsFromParts(
   return calls;
 }
 
+function validateJsonPrefixContents(prefixContents: readonly Content[]): void {
+  if (prefixContents.length % 2 !== 0) {
+    throw new LlmApiError(
+      `Gemini generateJson prefixContents must contain an even number of alternating user/model turns (got ${prefixContents.length}).`,
+      { retryable: false },
+    );
+  }
+
+  for (let i = 0; i < prefixContents.length; i += 1) {
+    const turn = prefixContents[i];
+    const expectedRole = i % 2 === 0 ? "user" : "model";
+    if (
+      turn === undefined ||
+      turn === null ||
+      typeof turn !== "object" ||
+      turn.role !== expectedRole
+    ) {
+      throw new LlmApiError(
+        `Gemini generateJson prefixContents[${i}] must have role "${expectedRole}" (got "${String(turn?.role)}").`,
+        { retryable: false },
+      );
+    }
+    if (!Array.isArray(turn.parts) || turn.parts.length === 0) {
+      throw new LlmApiError(
+        `Gemini generateJson prefixContents[${i}] must contain a non-empty parts array.`,
+        { retryable: false },
+      );
+    }
+  }
+}
+
+async function withCallAbortSignal<T>(
+  callTimeoutMs: number,
+  run: (abortSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(
+      new Error(`Gemini call exceeded total wall-clock timeout of ${callTimeoutMs}ms.`),
+    );
+  }, callTimeoutMs);
+
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createGeminiLlmClient(
   apiKey: string,
   options?: CreateGeminiLlmClientOptions,
@@ -110,8 +161,16 @@ export function createGeminiLlmClient(
       : [...DEFAULT_GEMINI_RETRY_STATUS_CODES],
   };
 
+  const perAttemptTimeoutMs = options?.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+  const rawCallTimeoutMs =
+    options?.callTimeoutMs ?? Math.max(perAttemptTimeoutMs, DEFAULT_GEMINI_CALL_TIMEOUT_MS);
+  const callTimeoutMs =
+    Number.isFinite(rawCallTimeoutMs) && rawCallTimeoutMs > 0
+      ? Math.floor(rawCallTimeoutMs)
+      : DEFAULT_GEMINI_CALL_TIMEOUT_MS;
+
   const httpOptions: HttpOptions = {
-    timeout: options?.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS,
+    timeout: perAttemptTimeoutMs,
     retryOptions,
     ...(options?.fetch !== undefined ? { fetch: options.fetch } : {}),
   };
@@ -123,23 +182,26 @@ export function createGeminiLlmClient(
 
   return {
     async generateToolTurn(req: LlmToolTurnRequest): Promise<LlmToolTurnResponse> {
-      const config: GenerateContentConfig = {
-        systemInstruction: req.systemInstruction,
-        tools: [{ functionDeclarations: structuredClone([...req.functionDeclarations]) }],
-        toolConfig: {
-          functionCallingConfig: {
-            mode: FunctionCallingConfigMode.AUTO,
-          },
-        },
-        ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-      };
-
       let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
       try {
-        response = await ai.models.generateContent({
-          model: req.model,
-          contents: structuredClone([...req.contents]),
-          config,
+        response = await withCallAbortSignal(callTimeoutMs, async (abortSignal) => {
+          const config: GenerateContentConfig = {
+            systemInstruction: req.systemInstruction,
+            tools: [{ functionDeclarations: structuredClone([...req.functionDeclarations]) }],
+            toolConfig: {
+              functionCallingConfig: {
+                mode: FunctionCallingConfigMode.AUTO,
+              },
+            },
+            abortSignal,
+            ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+          };
+
+          return await ai.models.generateContent({
+            model: req.model,
+            contents: structuredClone([...req.contents]),
+            config,
+          });
         });
       } catch (error: unknown) {
         throw toLlmApiError(error, "Gemini generateToolTurn failed");
@@ -178,14 +240,13 @@ export function createGeminiLlmClient(
     },
 
     async generateJson(req: LlmJsonRequest): Promise<LlmJsonResponse> {
-      const config: GenerateContentConfig = {
-        systemInstruction: req.systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: structuredClone(req.responseSchema),
-        ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-      };
+      let leadingContents: Content[] = [];
+      if (req.prefixContents !== undefined && req.prefixContents.length > 0) {
+        validateJsonPrefixContents(req.prefixContents);
+        leadingContents = structuredClone([...req.prefixContents]);
+      }
 
-      const contents: Content[] =
+      const tailContents: Content[] =
         req.sharedPrefix !== undefined && req.sharedPrefix.trim().length > 0
           ? [
               { role: "user", parts: [{ text: req.sharedPrefix }] },
@@ -194,12 +255,24 @@ export function createGeminiLlmClient(
             ]
           : [{ role: "user", parts: [{ text: req.prompt }] }];
 
+      const contents: Content[] = [...leadingContents, ...tailContents];
+
       let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
       try {
-        response = await ai.models.generateContent({
-          model: req.model,
-          contents,
-          config,
+        response = await withCallAbortSignal(callTimeoutMs, async (abortSignal) => {
+          const config: GenerateContentConfig = {
+            systemInstruction: req.systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: structuredClone(req.responseSchema),
+            abortSignal,
+            ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+          };
+
+          return await ai.models.generateContent({
+            model: req.model,
+            contents,
+            config,
+          });
         });
       } catch (error: unknown) {
         throw toLlmApiError(error, "Gemini generateJson failed");

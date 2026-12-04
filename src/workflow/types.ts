@@ -60,28 +60,30 @@ export interface WorkflowStepPolicy {
   readonly timeout?: WorkflowDurationString | number;
 }
 
+// Sized above MAX_GENERATION_ATTEMPTS (2) * DEFAULT_GEMINI_CALL_TIMEOUT_MS (4m) = 8m
+// with margin for DO RPC saveRunStep.
 export const LLM_STEP_CONFIG = Object.freeze({
   retries: Object.freeze({
     limit: 2,
     delay: "5 seconds" as const,
     backoff: "exponential" as const,
   }),
-  timeout: "5 minutes" as const,
+  timeout: "10 minutes" as const,
 } as const) satisfies WorkflowStepPolicy;
 
 export const ROLLOUT_SOFT_MAX_DURATION_MS = DEFAULT_ROLLOUT_MAX_DURATION_MS;
 
-// Rollout steps span multiple LLM turns (each already retried at the Gemini SDK layer).
+// Rollout steps span multiple LLM turns (each bounded by DEFAULT_GEMINI_CALL_TIMEOUT_MS = 4m).
 // Normal long rollouts stop gracefully at ROLLOUT_SOFT_MAX_DURATION_MS (12m) before the
-// 15m workflow timeout, and limit: 0 structurally prevents full-rollout re-execution or
-// delayed saveRunStep overwrites if a step still hits the hard timeout.
+// 18m workflow timeout (12m soft cap + 4m single-call ceiling + 2m saveRunStep margin),
+// and limit: 0 structurally prevents full-rollout re-execution or delayed saveRunStep overwrites.
 export const ROLLOUT_STEP_CONFIG = Object.freeze({
   retries: Object.freeze({
     limit: 0,
     delay: "5 seconds" as const,
     backoff: "constant" as const,
   }),
-  timeout: "15 minutes" as const,
+  timeout: "18 minutes" as const,
 } as const) satisfies WorkflowStepPolicy;
 
 export const DO_RPC_STEP_CONFIG = Object.freeze({
