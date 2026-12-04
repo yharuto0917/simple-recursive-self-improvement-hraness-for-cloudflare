@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -918,5 +919,142 @@ func TestModelInitInitialRunIDAndViewportScrolling(t *testing.T) {
 	m, _ = updateModel(t, m, keyCtrl('u'))
 	if m.View().Content == "" {
 		t.Fatalf("expected non-empty view after viewport scrolling")
+	}
+}
+
+func TestRunProgramQuitCancelsAPIOnlyNotParentCtx(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "quit_q", input: "q"},
+		{name: "quit_ctrl_c", input: "\x03"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parentCtx, parentCancel := context.WithCancel(context.Background())
+			defer parentCancel()
+
+			started := make(chan struct{})
+			canceled := make(chan error, 1)
+			var once sync.Once
+
+			client := &mockClient{
+				listRunsFn: func(ctx context.Context, _ string, _ api.ListRunsOptions) (api.RunListResponse, error) {
+					once.Do(func() { close(started) })
+					<-ctx.Done()
+					canceled <- ctx.Err()
+					return api.RunListResponse{}, ctx.Err()
+				},
+			}
+
+			pr, pw := io.Pipe()
+			defer pr.Close()
+
+			done := make(chan error, 1)
+			go func() {
+				done <- runProgram(
+					parentCtx,
+					client,
+					Options{Domain: "demo"},
+					tea.WithInput(pr),
+					tea.WithOutput(io.Discard),
+					tea.WithoutRenderer(),
+					tea.WithWindowSize(120, 40),
+				)
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for initial ListRuns call")
+			}
+
+			if _, err := io.WriteString(pw, tc.input); err != nil {
+				t.Fatalf("write input: %v", err)
+			}
+			_ = pw.Close()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("expected clean nil exit from p.Run() on %s, got: %v", tc.name, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for program exit on %s", tc.name)
+			}
+
+			select {
+			case apiErr := <-canceled:
+				if !errors.Is(apiErr, context.Canceled) {
+					t.Fatalf("expected in-flight API ctx error context.Canceled, got %v", apiErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("expected in-flight API ctx to be canceled on %s", tc.name)
+			}
+
+			if parentCtx.Err() != nil {
+				t.Fatalf("expected parent ctx to remain uncanceled on %s, got %v", tc.name, parentCtx.Err())
+			}
+		})
+	}
+}
+
+func TestRunProgramExternalParentCancelCancelsAPIAndProgram(t *testing.T) {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+
+	started := make(chan struct{})
+	canceled := make(chan error, 1)
+	var once sync.Once
+
+	client := &mockClient{
+		listRunsFn: func(ctx context.Context, _ string, _ api.ListRunsOptions) (api.RunListResponse, error) {
+			once.Do(func() { close(started) })
+			<-ctx.Done()
+			canceled <- ctx.Err()
+			return api.RunListResponse{}, ctx.Err()
+		},
+	}
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProgram(
+			parentCtx,
+			client,
+			Options{Domain: "demo"},
+			tea.WithInput(pr),
+			tea.WithOutput(io.Discard),
+			tea.WithoutRenderer(),
+			tea.WithWindowSize(120, 40),
+		)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for initial ListRuns call")
+	}
+
+	parentCancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, tea.ErrProgramKilled) {
+			t.Fatalf("expected program termination error on parent cancel, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for program exit after parent cancel")
+	}
+
+	select {
+	case apiErr := <-canceled:
+		if !errors.Is(apiErr, context.Canceled) {
+			t.Fatalf("expected in-flight API ctx error context.Canceled, got %v", apiErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected in-flight API ctx to be canceled on parent cancel")
 	}
 }

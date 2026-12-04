@@ -142,6 +142,10 @@ func NewModel(client Client, opts Options) Model {
 
 // Run validates options and launches the full-screen Bubble Tea v2 dashboard.
 func Run(ctx context.Context, client Client, opts Options) error {
+	return runProgram(ctx, client, opts)
+}
+
+func runProgram(ctx context.Context, client Client, opts Options, extraOpts ...tea.ProgramOption) error {
 	if client == nil {
 		return errors.New("tui client must not be nil")
 	}
@@ -158,13 +162,19 @@ func Run(ctx context.Context, client Client, opts Options) error {
 		ctx = context.Background()
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	// Keep Bubble Tea bound to parent ctx while apiCtx cancels only in-flight API requests on quit.
+	apiCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	m := NewModel(client, norm)
-	m.baseCtx = runCtx
+	m.baseCtx = apiCtx
 	m.cancel = cancel
-	p := tea.NewProgram(m, tea.WithContext(runCtx))
+
+	programOpts := make([]tea.ProgramOption, 0, 1+len(extraOpts))
+	programOpts = append(programOpts, tea.WithContext(ctx))
+	programOpts = append(programOpts, extraOpts...)
+
+	p := tea.NewProgram(m, programOpts...)
 	_, err := p.Run()
 	return err
 }
