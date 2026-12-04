@@ -93,7 +93,7 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   "## 2. Behavioral-Only Evaluation Principle",
   "- Base every diagnosis, proposal, comparison, attribution, and adoption decision strictly on directly observed execution behavior:",
   "  - Tool call sequencing, argument validity, and recovery from tool errors",
-  "  - Thoroughness of input inspection (`list_inputs` and `read_input` before concluding)",
+  "  - Thoroughness of input inspection (using pre-inlined input files in the initial message, and calling `read_input` for any omitted large files before concluding)",
   "  - Skill discovery and activation (`load_skill` invocations when relevant skills exist)",
   "  - Declarative hook triggers (`afterTool` error hints, `beforeFinish` blocks, and subsequent repair actions)",
   "  - Structural consistency and completeness of written artifacts (`write_artifact`) relative to the task",
@@ -115,6 +115,7 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   `  - At most ${HARNESS_LIMITS.MAX_HOOKS} hooks total.`,
   `  - Each hook \`id\` must match ${HARNESS_LIMITS.HOOK_ID_REGEX.source} and be unique across all hooks.`,
   "  - `beforeFinish` hook: requires non-empty `blockReason` (<= 500 chars) and at least one non-empty condition among `requireToolCalled` (1..10 valid tool names), `requireArtifactNames` (1..10 relative virtual filenames using `[A-Za-z0-9._-]` segments separated by `/`, no leading `/`, no `\\`, no `.` or `..`, <= 128 chars), or `requireJsonKeys` (`{ artifact: <valid filename>, keys: [1..10 non-empty strings <= 128 chars] }`).",
+  '  - Input pre-inlining note: small-to-medium input files are pre-inlined directly into the Solver\'s initial message. Do NOT unconditionally enforce `requireToolCalled: ["read_input"]` (or `list_inputs`) in a `beforeFinish` hook; `read_input` is only required when large input files were omitted from the initial message.',
   `  - \`afterTool\` hook: optional \`toolName\` (one of the valid tool names, or \`null\`/omitted for any tool), non-empty safe \`matchErrorRegex\` (<= ${HARNESS_LIMITS.MAX_HOOK_REGEX_CHARS} chars), and non-empty \`appendHint\` (<= ${HARNESS_LIMITS.MAX_HOOK_TEXT_CHARS} chars).`,
   "  - Safe regex rule: `matchErrorRegex` must compile and MUST NOT use nested quantifiers (e.g. `(a+)+`), quantified alternation groups (e.g. `(a|aa)+`), consecutive quantifiers, quantifier bounds > 20, backreferences (`\\1`, `\\k<name>`), or lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).",
   "- Generalization rule (anti-overfitting):",
@@ -139,6 +140,11 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   "- Library entry character limits: `cue` non-empty <= 240 chars, `lesson` non-empty <= 500 chars, `evidence` non-empty <= 500 chars.",
 ].join("\n");
 
+// Gemini 4 implicit caching places a KV checkpoint at (promptTokens_1 - 2,049).
+// Because Step 2 runs propose-inv then propose-dom sequentially with identical
+// systemInstruction, sharedPrefix, ack, and PROPOSE_RESPONSE_SCHEMA, keeping
+// DOM_ROLE_DIRECTIVE meaningfully longer than INV_ROLE_DIRECTIVE ensures
+// promptTokens_dom >= promptTokens_inv so propose-dom hits the sharedPrefix checkpoint.
 const INV_ROLE_DIRECTIVE: string = [
   "## Role Directive: INV (Workflow Procedures & Declarative Hooks)",
   "Analyze Section 4 (Base Rollout Observation) together with Section 1 (Base Harness) and Section 3 (Domain Library).",
@@ -157,6 +163,8 @@ const DOM_ROLE_DIRECTIVE: string = [
   "Analyze Section 4 (Base Rollout Observation) together with Section 1 (Base Harness) and Section 3 (Domain Library).",
   "- Focus on reusable domain knowledge encoded in `skills` (`skillOps`) and matching triggers in `system`:",
   "  - Create or refine concise, reusable skills covering domain conventions, structured artifact requirements, verification checklists, or domain edge cases revealed by the rollout.",
+  "  - Keep each skill modular: write a crisp `description` stating when to load it, and organize `body` into actionable domain rules, output schemas, or edge-case checklists instead of repeating generic tool usage.",
+  "  - Prefer refining an existing skill over creating overlapping duplicates so skills remain compact within harness limits.",
   "  - Whenever you add a new skill key, you MUST also update `system` (e.g. under `## Available Skills`) to reference that exact skill key as a standalone identifier so the agent knows when to call `load_skill` and validation passes without `UNTRIGGERED_SKILL`.",
   "  - Whenever you delete a skill, remove stale references to it from `system`.",
   "- Keep `hookOps: []` (INV handles declarative hooks).",
@@ -389,21 +397,9 @@ function formatArtifactsSummary(rollout: RolloutResult): string {
   return truncateHead(combined, PROMPT_LIMITS.MAX_ARTIFACTS_SECTION_CHARS);
 }
 
-function formatRolloutObservation(
-  rollout: RolloutResult,
-  maxTrajectoryChars: number,
-  trajectoryKind: string,
-  artifactsKind: string,
-  subHeadingPrefix: "###" | "####",
-): string {
+function formatRolloutMetrics(rollout: RolloutResult, subHeadingPrefix: "###" | "####"): string {
   const loadedSkillsText =
     rollout.metrics.loadedSkills.length > 0 ? rollout.metrics.loadedSkills.join(", ") : "(none)";
-  const boundedTrajectory =
-    rollout.trajectory.length > 0
-      ? truncateTrajectory(rollout.trajectory, maxTrajectoryChars)
-      : "(empty)";
-  const artifactsSummary = formatArtifactsSummary(rollout);
-
   return [
     `${subHeadingPrefix} Behavioral Metrics`,
     `- status: ${rollout.status}`,
@@ -414,6 +410,24 @@ function formatRolloutObservation(
     `- hookBlocks: ${rollout.metrics.hookBlocks}`,
     `- loadedSkills: ${loadedSkillsText}`,
     `- compactionCount: ${rollout.metrics.compactionCount}`,
+  ].join("\n");
+}
+
+function formatRolloutObservation(
+  rollout: RolloutResult,
+  maxTrajectoryChars: number,
+  trajectoryKind: string,
+  artifactsKind: string,
+  subHeadingPrefix: "###" | "####",
+): string {
+  const boundedTrajectory =
+    rollout.trajectory.length > 0
+      ? truncateTrajectory(rollout.trajectory, maxTrajectoryChars)
+      : "(empty)";
+  const artifactsSummary = formatArtifactsSummary(rollout);
+
+  return [
+    formatRolloutMetrics(rollout, subHeadingPrefix),
     "",
     `${subHeadingPrefix} Trajectory`,
     wrapUntrustedData(trajectoryKind, boundedTrajectory),
@@ -445,6 +459,21 @@ function formatProbeBranch(
 ): string {
   const prefix = label.toLowerCase();
   const skillsCount = Object.keys(harness.skills).length;
+  const rolloutSection = diff.hasChanges
+    ? formatRolloutObservation(
+        rollout,
+        PROMPT_LIMITS.MAX_PROBE_TRAJECTORY_CHARS,
+        `${prefix}_probe_trajectory`,
+        `${prefix}_probe_artifacts`,
+        "####",
+      )
+    : [
+        "#### Probe Rollout",
+        "No harness changes were proposed; probe rollout was skipped and reuses Section 4 (Base Rollout Observation) from the shared run context above.",
+        "",
+        formatRolloutMetrics(rollout, "####"),
+      ].join("\n");
+
   return [
     `### ${label} Proposal & Probe Rollout`,
     `- fallbackUsed: ${String(fallbackUsed)}`,
@@ -461,13 +490,7 @@ function formatProbeBranch(
     sanitizeUntrustedClosingTag(diff.editsMd),
     "~~~~",
     "",
-    formatRolloutObservation(
-      rollout,
-      PROMPT_LIMITS.MAX_PROBE_TRAJECTORY_CHARS,
-      `${prefix}_probe_trajectory`,
-      `${prefix}_probe_artifacts`,
-      "####",
-    ),
+    rolloutSection,
   ].join("\n");
 }
 
@@ -601,26 +624,38 @@ export function formatCandidateAndFinalRollout(input: ReflectSuffixInput): strin
   ].join("\n");
 }
 
+export function buildProposeRolePrompt(role: "INV" | "DOM"): string {
+  return role === "INV" ? INV_ROLE_DIRECTIVE : DOM_ROLE_DIRECTIVE;
+}
+
+export function buildComposeRolePrompt(probeComparison: ProbeComparisonInput): string {
+  return `${formatProbeComparison(probeComparison)}\n\n${COMPOSE_ROLE_DIRECTIVE}`;
+}
+
+export function buildReflectRolePrompt(candidateAndFinal: ReflectSuffixInput): string {
+  return `${formatCandidateAndFinalRollout(candidateAndFinal)}\n\n${REFLECT_ROLE_DIRECTIVE}`;
+}
+
 export function buildInvPrompt(sharedPrefix: string): string {
-  return `${sharedPrefix}\n\n${INV_ROLE_DIRECTIVE}`;
+  return `${sharedPrefix}\n\n${buildProposeRolePrompt("INV")}`;
 }
 
 export function buildDomPrompt(sharedPrefix: string): string {
-  return `${sharedPrefix}\n\n${DOM_ROLE_DIRECTIVE}`;
+  return `${sharedPrefix}\n\n${buildProposeRolePrompt("DOM")}`;
 }
 
 export function buildComposePrompt(
   sharedPrefix: string,
   probeComparison: ProbeComparisonInput,
 ): string {
-  return `${sharedPrefix}\n\n${formatProbeComparison(probeComparison)}\n\n${COMPOSE_ROLE_DIRECTIVE}`;
+  return `${sharedPrefix}\n\n${buildComposeRolePrompt(probeComparison)}`;
 }
 
 export function buildReflectPrompt(
   sharedPrefix: string,
   candidateAndFinal: ReflectSuffixInput,
 ): string {
-  return `${sharedPrefix}\n\n${formatCandidateAndFinalRollout(candidateAndFinal)}\n\n${REFLECT_ROLE_DIRECTIVE}`;
+  return `${sharedPrefix}\n\n${buildReflectRolePrompt(candidateAndFinal)}`;
 }
 
 export function buildValidationRetryPrompt(

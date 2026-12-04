@@ -27,6 +27,14 @@ export interface RolloutResult {
   readonly metrics: RolloutMetrics;
 }
 
+export const DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS = 48_000;
+export const DEFAULT_MAX_INLINE_INPUT_FILE_CHARS = 24_000;
+
+export interface InlineInputOptions {
+  readonly maxTotalChars?: number;
+  readonly maxFileChars?: number;
+}
+
 export interface RunRolloutParams {
   readonly llm: LlmClient;
   readonly harness: HarnessTree;
@@ -36,11 +44,12 @@ export interface RunRolloutParams {
   readonly compactionModel?: string;
   readonly maxToolTurns?: number;
   readonly temperature?: number;
+  readonly inlineInputOptions?: InlineInputOptions;
 }
 
 export const SHORT_TERM_MEMORY_LIMITS = Object.freeze({
   COMPACTION_TRIGGER_CHARS: 180_000,
-  PRESERVE_HEAD_CONTENTS: 1,
+  PRESERVE_HEAD_CONTENTS: 3,
   PRESERVE_TAIL_TURNS: 2,
   COMPACTED_TOOL_OUTPUT_PREVIEW_CHARS: 1_200,
   COMPACTION_MIN_SAVINGS_CHARS: 30_000,

@@ -1,5 +1,6 @@
 import { type Content, type FunctionCall, type Part, type Schema, Type } from "@google/genai";
 import { type LlmClient, LlmJsonParseError, type TokenUsage } from "../llm";
+import { SOLVER_CONTEXT_ACK_TEXT } from "./tools";
 import {
   type CompactionLimits,
   type CompactionSummarySource,
@@ -8,6 +9,8 @@ import {
   type CompactShortTermMemoryWithLlmResult,
   SHORT_TERM_MEMORY_LIMITS,
 } from "./types";
+
+const LEGACY_PRESERVE_HEAD_CONTENTS = 1;
 
 const COMPACTED_PREVIEW_HEAD_CHARS = 800;
 const COMPACTED_PREVIEW_TAIL_CHARS = 200;
@@ -537,6 +540,45 @@ type PhaseAPreparation =
       readonly minSavingsChars: number;
     };
 
+function extractPlainText(content: Content | undefined): string {
+  return (content?.parts ?? []).map((p) => (typeof p.text === "string" ? p.text : "")).join("");
+}
+
+function hasThreeTurnSolverPrefix(contents: readonly Content[]): boolean {
+  if (contents.length < SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS) {
+    return false;
+  }
+  const c0 = contents[0];
+  const c1 = contents[1];
+  const c2 = contents[2];
+  if (c0?.role !== "user" || c1?.role !== "model" || c2?.role !== "user") {
+    return false;
+  }
+  const c1Parts = c1.parts ?? [];
+  const c2Parts = c2.parts ?? [];
+  if (
+    c1Parts.some((p) => p.functionCall !== undefined) ||
+    c2Parts.some((p) => p.functionResponse !== undefined)
+  ) {
+    return false;
+  }
+  const c1Text = extractPlainText(c1);
+  const c2Text = extractPlainText(c2);
+  return c1Text === SOLVER_CONTEXT_ACK_TEXT || c2Text.includes("<harness_instructions>");
+}
+
+function resolvePreserveHeadContents(
+  contents: readonly Content[],
+  limits?: CompactionLimits,
+): number {
+  if (limits?.preserveHeadContents !== undefined) {
+    return limits.preserveHeadContents;
+  }
+  return hasThreeTurnSolverPrefix(contents)
+    ? SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS
+    : LEGACY_PRESERVE_HEAD_CONTENTS;
+}
+
 function preparePhaseAOrNeedPhaseB(
   contents: readonly Content[],
   compactionCount: number,
@@ -544,8 +586,7 @@ function preparePhaseAOrNeedPhaseB(
 ): PhaseAPreparation {
   const triggerChars =
     limits?.compactionTriggerChars ?? SHORT_TERM_MEMORY_LIMITS.COMPACTION_TRIGGER_CHARS;
-  const preserveHeadContents =
-    limits?.preserveHeadContents ?? SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS;
+  const preserveHeadContents = resolvePreserveHeadContents(contents, limits);
   const preserveTailTurns =
     limits?.preserveTailTurns ?? SHORT_TERM_MEMORY_LIMITS.PRESERVE_TAIL_TURNS;
   const previewLimit =

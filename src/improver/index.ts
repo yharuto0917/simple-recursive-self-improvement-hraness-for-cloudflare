@@ -16,10 +16,9 @@ import {
   type TokenUsageSummary,
 } from "../llm";
 import {
-  buildComposePrompt,
-  buildDomPrompt,
-  buildInvPrompt,
-  buildReflectPrompt,
+  buildComposeRolePrompt,
+  buildProposeRolePrompt,
+  buildReflectRolePrompt,
   buildValidationRetryPrompt,
   SHARED_IMPROVER_SYSTEM_INSTRUCTION,
 } from "../prompts";
@@ -75,6 +74,7 @@ export { LIBRARY_ENTRY_LIMITS, MAX_GENERATION_ATTEMPTS } from "./types";
 
 function buildJsonRequest(params: {
   readonly model: string;
+  readonly sharedPrefix: string;
   readonly prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
   readonly temperature?: number;
@@ -82,6 +82,7 @@ function buildJsonRequest(params: {
   return {
     model: params.model,
     systemInstruction: SHARED_IMPROVER_SYSTEM_INSTRUCTION,
+    sharedPrefix: params.sharedPrefix,
     prompt: params.prompt,
     responseSchema: params.responseSchema,
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -143,6 +144,7 @@ type RetryGenerationOutcome<T> =
 async function runValidatedJsonGeneration<T>(params: {
   readonly llm: LlmClient;
   readonly model: string;
+  readonly sharedPrefix: string;
   readonly attempt1Prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
   readonly temperature?: number;
@@ -158,6 +160,7 @@ async function runValidatedJsonGeneration<T>(params: {
       params.llm,
       buildJsonRequest({
         model: params.model,
+        sharedPrefix: params.sharedPrefix,
         prompt: currentPrompt,
         responseSchema: params.responseSchema,
         ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -206,14 +209,12 @@ interface ValidatedProposal {
 }
 
 export async function proposeHarness(params: ProposeHarnessParams): Promise<ProposeResult> {
-  const attempt1Prompt =
-    params.role === "INV"
-      ? buildInvPrompt(params.sharedPrefix)
-      : buildDomPrompt(params.sharedPrefix);
+  const attempt1Prompt = buildProposeRolePrompt(params.role);
 
   const outcome = await runValidatedJsonGeneration<ValidatedProposal>({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: PROPOSE_RESPONSE_SCHEMA,
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -287,7 +288,7 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
     };
   }
 
-  const attempt1Prompt = buildComposePrompt(params.sharedPrefix, {
+  const attempt1Prompt = buildComposeRolePrompt({
     invHypothesis: params.invResult.hypothesis,
     invHarness: params.invResult.harness,
     invDiff: params.invResult.diff,
@@ -303,6 +304,7 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
   const outcome = await runValidatedJsonGeneration<ValidatedComposeSelection>({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: COMPOSE_RESPONSE_SCHEMA,
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -409,7 +411,7 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
 }
 
 export async function reflectOnRollout(params: ReflectOnRolloutParams): Promise<ReflectEvaluation> {
-  const attempt1Prompt = buildReflectPrompt(params.sharedPrefix, {
+  const attempt1Prompt = buildReflectRolePrompt({
     composeDecision: params.composeResult.decision,
     composeReasoning: params.composeResult.reasoning,
     candidateHarness: params.composeResult.candidateHarness,
@@ -420,6 +422,7 @@ export async function reflectOnRollout(params: ReflectOnRolloutParams): Promise<
   const outcome = await runValidatedJsonGeneration({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: REFLECT_RESPONSE_SCHEMA,
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),

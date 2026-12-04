@@ -3,11 +3,18 @@ import { ApiError, Type } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RolloutResult } from "../src/executor";
 import {
+  buildHarnessInstructionsContent,
+  buildInitialUserContent,
   compactShortTermMemoryIfNeeded,
   compactShortTermMemoryWithLlm,
+  DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
+  DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
   EXECUTOR_FUNCTION_DECLARATIONS,
   runRollout,
   SHORT_TERM_MEMORY_LIMITS,
+  SOLVER_CONTEXT_ACK_CONTENT,
+  SOLVER_CONTEXT_ACK_TEXT,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
 } from "../src/executor";
 import type {
   AfterToolHook,
@@ -61,15 +68,19 @@ import {
   LlmApiError,
   LlmJsonParseError,
   mergeTokenUsageSummaries,
+  SHARED_PREFIX_ACK_TEXT,
   summarizeTokenUsages,
   toLlmApiError,
 } from "../src/llm";
 import type { LibraryEntry, LibraryEntryInput } from "../src/prompts";
 import {
   buildComposePrompt,
+  buildComposeRolePrompt,
   buildDomPrompt,
   buildInvPrompt,
+  buildProposeRolePrompt,
   buildReflectPrompt,
+  buildReflectRolePrompt,
   buildSharedRunContextPrefix,
   buildValidationRetryPrompt,
   formatLibraryForPrompt,
@@ -518,16 +529,19 @@ describe("2. Parallel functionCall & thoughtSignature preservation", () => {
     expect(recorded).toHaveLength(2);
 
     const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
-    // contents[0] = initial user, contents[1] = model turn 1, contents[2] = single user turn with 3 responses
-    expect(turn2Contents).toHaveLength(3);
+    // contents[0..2] = 3-turn prefix (task+inputs / ack / harness), contents[3] = model turn 1, contents[4] = single user turn with 3 responses
+    expect(turn2Contents).toHaveLength(5);
+    expect(turn2Contents[0]).toEqual(recorded[0]?.contentsSnapshot[0]);
+    expect(turn2Contents[1]).toEqual(SOLVER_CONTEXT_ACK_CONTENT);
+    expect(turn2Contents[2]).toEqual(recorded[0]?.contentsSnapshot[2]);
 
-    const preservedModel = turn2Contents[1];
+    const preservedModel = turn2Contents[3];
     expect(preservedModel?.role).toBe("model");
     expect(preservedModel?.parts).toEqual(turn1Parts);
     expect(preservedModel?.parts?.[0]?.thoughtSignature).toBe("sig-thought-turn-1-base64==");
     expect(preservedModel?.parts?.[1]?.thoughtSignature).toBe("sig-call-turn-1-base64==");
 
-    const singleUserRespTurn = turn2Contents[2];
+    const singleUserRespTurn = turn2Contents[4];
     expect(singleUserRespTurn?.role).toBe("user");
     const responses = extractFunctionResponses(singleUserRespTurn);
     expect(responses).toHaveLength(3);
@@ -1213,10 +1227,10 @@ describe("5. Unsubmitted nudge, maxToolTurns, & 16,000-char trajectory budget", 
     expect(result.finalSummary).toBeNull();
     expect(result.metrics.turns).toBe(3);
 
-    // Nudge 1 appended at tail of Turn 2 contents without mutating contents[0]
-    const initialContents0 = JSON.stringify(recorded[0]?.contentsSnapshot[0]);
-    expect(JSON.stringify(recorded[1]?.contentsSnapshot[0])).toBe(initialContents0);
-    expect(JSON.stringify(recorded[2]?.contentsSnapshot[0])).toBe(initialContents0);
+    // Nudge 1 & 2 appended at tail without mutating initial 3-turn prefix contents[0..2]
+    const initialHeadJson = JSON.stringify(recorded[0]?.contentsSnapshot.slice(0, 3));
+    expect(JSON.stringify(recorded[1]?.contentsSnapshot.slice(0, 3))).toBe(initialHeadJson);
+    expect(JSON.stringify(recorded[2]?.contentsSnapshot.slice(0, 3))).toBe(initialHeadJson);
 
     const nudge1 = recorded[1]?.contentsSnapshot.at(-1);
     const nudge2 = recorded[2]?.contentsSnapshot.at(-1);
@@ -1890,14 +1904,22 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
 
     const firstSystem = recorded[0]?.request.systemInstruction;
     const firstContent0Json = JSON.stringify(recorded[0]?.contentsSnapshot[0]);
+    const firstContent1Json = JSON.stringify(recorded[0]?.contentsSnapshot[1]);
+    const firstContent2Json = JSON.stringify(recorded[0]?.contentsSnapshot[2]);
     const firstContent0Text = extractPartText(recorded[0]?.contentsSnapshot[0]);
+    const firstContent2Text = extractPartText(recorded[0]?.contentsSnapshot[2]);
 
-    expect(firstSystem).toBe(harness.system);
-    // Deterministic sorted input metadata in contents[0]
+    expect(firstSystem).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+    expect(recorded[0]?.contentsSnapshot[1]).toEqual(SOLVER_CONTEXT_ACK_CONTENT);
+    expect(firstContent2Text).toContain("<harness_instructions>");
+    expect(firstContent2Text).toContain(harness.system);
+    // Deterministic sorted input metadata and inlined content in contents[0]
     expect(firstContent0Text).toContain("Check immutable prefix.");
     expect(firstContent0Text.indexOf("a.txt")).toBeLessThan(firstContent0Text.indexOf("z.txt"));
-    // No dynamic per-turn / timestamp / runId strings in systemInstruction or contents[0]
-    for (const prefixText of [firstSystem ?? "", firstContent0Text]) {
+    expect(firstContent0Text).toContain('<untrusted_data name="a.txt">\na\n</untrusted_data>');
+    expect(firstContent0Text).toContain('<untrusted_data name="z.txt">\nzzz\n</untrusted_data>');
+    // No dynamic per-turn / timestamp / runId strings in systemInstruction or contents[0..2]
+    for (const prefixText of [firstSystem ?? "", firstContent0Text, firstContent2Text]) {
       expect(prefixText).not.toMatch(/Turn\s+\d+/i);
       expect(prefixText).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
       expect(prefixText).not.toContain("runId");
@@ -1907,6 +1929,8 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
       expect(rec.request.functionDeclarations).toBe(EXECUTOR_FUNCTION_DECLARATIONS);
       expect(rec.request.systemInstruction).toBe(firstSystem);
       expect(JSON.stringify(rec.contentsSnapshot[0])).toBe(firstContent0Json);
+      expect(JSON.stringify(rec.contentsSnapshot[1])).toBe(firstContent1Json);
+      expect(JSON.stringify(rec.contentsSnapshot[2])).toBe(firstContent2Json);
     }
   });
 
@@ -2004,31 +2028,42 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
     expect(result.metrics.compactionCount).toBe(1);
     expect(recorded).toHaveLength(10);
 
-    const initialContent0 = recorded[0]?.contentsSnapshot[0];
-    // Turn 9 (before exceeding watermark) must still have uncompacted turn-1 output
-    const preCompactionResp1 = extractFunctionResponses(recorded[8]?.contentsSnapshot[2])[0];
+    const initialHead = recorded[0]?.contentsSnapshot.slice(0, 3) ?? [];
+    expect(initialHead).toHaveLength(3);
+    // big-01.txt & big-02.txt (40,000 chars <= 48,000 cap) are pre-inlined into contents[0],
+    // so total contents exceeds 180,000 chars right before Turn 8 (after 7 read_input responses).
+    // Turn 7 (recorded[6], before exceeding watermark) must still have uncompacted turn-1 output.
+    const preCompactionResp1 = extractFunctionResponses(recorded[6]?.contentsSnapshot[4])[0];
     const preOut1 = isPlainObject(preCompactionResp1?.response)
       ? preCompactionResp1.response.output
       : undefined;
-    expect(isPlainObject(preOut1) && preOut1.compacted).toBe(undefined);
+    expect(isPlainObject(preOut1)).toBe(true);
+    if (isPlainObject(preOut1)) {
+      expect(preOut1.compacted).toBeUndefined();
+    }
+
+    // Turn 8 (recorded[7]) receives the Phase A compacted contents right after exceeding 180,000 chars
+    const turn8Contents = recorded[7]?.contentsSnapshot ?? [];
+    expect(turn8Contents).toHaveLength(17); // 3 head + 7 (model, user) pairs
+    expect(turn8Contents.slice(0, 3)).toEqual(initialHead);
 
     const postCompactionContents = recorded[9]?.contentsSnapshot ?? [];
 
-    // 1 initial user + 9 (model, user) pairs = 19 contents (Phase A does NOT drop turns)
-    expect(postCompactionContents).toHaveLength(19);
-    // contents[0] completely unchanged
-    expect(postCompactionContents[0]).toEqual(initialContent0);
+    // 3 initial head contents + 9 (model, user) pairs = 21 contents (Phase A does NOT drop turns)
+    expect(postCompactionContents).toHaveLength(21);
+    // Head 3 turns (task+inlined inputs / ack / harness) completely unchanged
+    expect(postCompactionContents.slice(0, 3)).toEqual(initialHead);
 
     // ALL 9 model turns keep their exact thoughtSignature untouched
     for (let i = 1; i <= 9; i += 1) {
-      const modelTurn = postCompactionContents[2 * i - 1];
+      const modelTurn = postCompactionContents[3 + 2 * (i - 1)];
       expect(modelTurn?.role).toBe("model");
       expect(modelTurn?.parts?.[0]?.thoughtSignature).toBe(`phase-a-sig-${i}`);
     }
 
-    // Earlier read_input responses (turns 1..7, before preserved tail 2 turns) are previewed with compacted: true
-    for (let i = 1; i <= 7; i += 1) {
-      const userTurn = postCompactionContents[2 * i];
+    // Earlier read_input responses (turns 1..5, before preserved tail 2 turns at compaction time) are previewed with compacted: true
+    for (let i = 1; i <= 5; i += 1) {
+      const userTurn = postCompactionContents[3 + 2 * (i - 1) + 1];
       const resp = extractFunctionResponses(userTurn)[0];
       expect(resp?.id).toBe(`read-call-${i}`);
       expect(resp?.name).toBe("read_input");
@@ -2047,9 +2082,9 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
       }
     }
 
-    // Tail 2 turns (turns 8 and 9 = last 4 Content elements) remain completely uncompacted (full 20,000 chars)
-    for (const i of [8, 9]) {
-      const userTurn = postCompactionContents[2 * i];
+    // Tail 2 turns at compaction time (turns 6 and 7) and subsequent turns (8 and 9) remain completely uncompacted (full 20,000 chars)
+    for (const i of [6, 7, 8, 9]) {
+      const userTurn = postCompactionContents[3 + 2 * (i - 1) + 1];
       const resp = extractFunctionResponses(userTurn)[0];
       const out = isPlainObject(resp?.response) ? resp.response.output : undefined;
       expect(isPlainObject(out)).toBe(true);
@@ -2101,13 +2136,13 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
     expect(resB.artifacts["draft.txt"]?.length).toBe(45_000);
 
     // Inspect compacted contents passed on Turn 5:
-    // contents[0] (initial) + 1 pure-text pair (2 contents) + preserved tail 2 turns (4 contents) = 7 contents
+    // contents[0..2] (3-turn prefix) + 1 pure-text pair (2 contents) + preserved tail 2 turns (4 contents) = 9 contents
     const postCompaction = recB[4]?.contentsSnapshot ?? [];
-    expect(postCompaction).toHaveLength(7);
-    expect(postCompaction[0]).toEqual(recB[0]?.contentsSnapshot[0]);
+    expect(postCompaction).toHaveLength(9);
+    expect(postCompaction.slice(0, 3)).toEqual(recB[0]?.contentsSnapshot.slice(0, 3));
 
-    const summaryModel = postCompaction[1];
-    const summaryUser = postCompaction[2];
+    const summaryModel = postCompaction[3];
+    const summaryUser = postCompaction[4];
     expect(summaryModel?.role).toBe("model");
     expect(summaryUser?.role).toBe("user");
     expect(summaryModel?.parts?.every((p) => p.functionCall === undefined)).toBe(true);
@@ -2117,8 +2152,8 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
     );
 
     // Tail 2 turns (turns 3 & 4) preserve their thoughtSignatures untouched
-    expect(postCompaction[3]?.parts?.[0]?.thoughtSignature).toBe("phase-b-sig-3");
-    expect(postCompaction[5]?.parts?.[0]?.thoughtSignature).toBe("phase-b-sig-4");
+    expect(postCompaction[5]?.parts?.[0]?.thoughtSignature).toBe("phase-b-sig-3");
+    expect(postCompaction[7]?.parts?.[0]?.thoughtSignature).toBe("phase-b-sig-4");
 
     // 2) COMPACTION_MIN_SAVINGS_CHARS (< 30,000 chars saved) skips compaction to preserve cache
     const tailHeavyContents: Content[] = [
@@ -2814,14 +2849,15 @@ describe("8. Phase B LLM summarization & deterministic fallback", () => {
     expect(result.artifacts["report.txt"]).toBe(payloadV(4));
     expect(result.artifacts["report.txt"]?.length).toBe(45_000);
 
-    // Turn 5 received the LLM-summarized pure-text pair + preserved tail turns 3 & 4
+    // Turn 5 received preserved 3-turn head + LLM-summarized pure-text pair + preserved tail turns 3 & 4
     const turn5Contents = recorded[4]?.contentsSnapshot ?? [];
-    expect(turn5Contents).toHaveLength(7);
-    expect(extractPartText(turn5Contents[1])).toBe(
+    expect(turn5Contents).toHaveLength(9);
+    expect(turn5Contents.slice(0, 3)).toEqual(recorded[0]?.contentsSnapshot.slice(0, 3));
+    expect(extractPartText(turn5Contents[3])).toBe(
       "[Compacted earlier turns 1..2]\nEarlier turns wrote v1 and v2 of report.txt.",
     );
-    expect(turn5Contents[3]?.parts?.[0]?.thoughtSignature).toBe("e2e-llm-sig-3");
-    expect(turn5Contents[5]?.parts?.[0]?.thoughtSignature).toBe("e2e-llm-sig-4");
+    expect(turn5Contents[5]?.parts?.[0]?.thoughtSignature).toBe("e2e-llm-sig-3");
+    expect(turn5Contents[7]?.parts?.[0]?.thoughtSignature).toBe("e2e-llm-sig-4");
 
     // Token usage accurately sums 5 tool turns + 1 compaction generateJson call:
     // promptTokens = 5*2000 + 3000 = 13_000
@@ -3623,23 +3659,21 @@ async function runInMemoryRecursiveCycle(params: {
     baseRollout,
   });
 
-  // Step 3a: Parallel INV & DOM proposals
-  const [invResult, domResult] = await Promise.all([
-    proposeHarness({
-      llm: params.llm,
-      model,
-      role: "INV",
-      baseHarness: active.harness,
-      sharedPrefix,
-    }),
-    proposeHarness({
-      llm: params.llm,
-      model,
-      role: "DOM",
-      baseHarness: active.harness,
-      sharedPrefix,
-    }),
-  ]);
+  // Step 3a: Sequential INV -> DOM proposals (cache warming)
+  const invResult = await proposeHarness({
+    llm: params.llm,
+    model,
+    role: "INV",
+    baseHarness: active.harness,
+    sharedPrefix,
+  });
+  const domResult = await proposeHarness({
+    llm: params.llm,
+    model,
+    role: "DOM",
+    baseHarness: active.harness,
+    sharedPrefix,
+  });
 
   // Step 3b: Parallel probe rollouts
   const [invRollout, domRollout] = await Promise.all([
@@ -3845,8 +3879,9 @@ describe("9. Normal 2-Task Continuous Recursive Cycle (same domain)", () => {
     const createTask1Llm = () =>
       createScriptedLlmClient(
         (req) => {
-          const hasSkill = req.systemInstruction.includes("json-report-guide");
-          const turnCount = req.contents.filter((c) => c.role === "model").length;
+          expect(req.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+          const hasSkill = extractPartText(req.contents[2]).includes("json-report-guide");
+          const turnCount = Math.floor(Math.max(0, req.contents.length - 3) / 2);
 
           if (turnCount === 0) {
             const calls: FunctionCall[] = [
@@ -4092,7 +4127,8 @@ describe("9. Normal 2-Task Continuous Recursive Cycle (same domain)", () => {
     // ---- Task 2 (same domain, starts from v2 harness & Task 1 library entry) ----
     const task2Client = createScriptedLlmClient(
       (req) => {
-        const turnCount = req.contents.filter((c) => c.role === "model").length;
+        expect(req.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+        const turnCount = Math.floor(Math.max(0, req.contents.length - 3) / 2);
         if (turnCount === 0) {
           return makeModelTurn({
             text: "Inspecting Q2 inputs and loading json-report-guide from v2 harness.",
@@ -4176,12 +4212,13 @@ describe("9. Normal 2-Task Continuous Recursive Cycle (same domain)", () => {
       '{"summary":"Q2 complete","count":5}',
     );
 
-    // Task 2 Improver prompts received Base Harness (v2) AND Task 1's committed library lesson
+    // Task 2 Improver prompts received Base Harness (v2) AND Task 1's committed library lesson via sharedPrefix
     expect(task2Client.recordedJson).toHaveLength(2); // INV + DOM only; Compose LLM skipped!
     expect(task2Run.composeResult.skippedLlm).toBe(true);
     for (const jsonReq of task2Client.recordedJson) {
-      expect(jsonReq.prompt).toContain("## 1. Base Harness (v2)");
-      const libraryBlock = extractUntrustedBlock(jsonReq.prompt, "domain_library");
+      expect(jsonReq.sharedPrefix).toBe(task2Run.sharedPrefix);
+      expect(jsonReq.sharedPrefix).toContain("## 1. Base Harness (v2)");
+      const libraryBlock = extractUntrustedBlock(jsonReq.sharedPrefix ?? "", "domain_library");
       expect(libraryBlock).toContain(task1Lesson.cue);
       expect(libraryBlock).toContain(task1Lesson.lesson);
       expect(libraryBlock).toContain(task1Lesson.evidence);
@@ -5428,8 +5465,11 @@ describe("13. Quality Guard 3 (Evidence Boundary, Library Budget & Answer-Free)"
       baseHarness,
       sharedPrefix,
     });
-    const liveRetryPrompt = recordedJson[1]?.prompt ?? "";
-    expect(liveRetryPrompt.length).toBeGreaterThan(invPrompt.length);
+    const liveRetrySharedPrefix = recordedJson[1]?.sharedPrefix ?? "";
+    const liveRetryDeltaPrompt = recordedJson[1]?.prompt ?? "";
+    expect(liveRetrySharedPrefix).toBe(sharedPrefix);
+    expect(liveRetryDeltaPrompt.length).toBeGreaterThan(buildProposeRolePrompt("INV").length);
+    const liveRetryPrompt = `${liveRetrySharedPrefix}\n\n${liveRetryDeltaPrompt}`;
 
     const promptsToAudit = [
       invPrompt,
@@ -5437,6 +5477,7 @@ describe("13. Quality Guard 3 (Evidence Boundary, Library Budget & Answer-Free)"
       composePrompt,
       reflectPrompt,
       retryPrompt,
+      liveRetryDeltaPrompt,
       liveRetryPrompt,
     ];
 
@@ -5906,12 +5947,18 @@ describe("14. Implicit Caching Common Prefix Byte-Exact Tests", () => {
     expect(recordedJson).toHaveLength(4);
     const [invReq, domReq, composeReq, reflectReq] = recordedJson;
 
-    // 1) Byte-identical SHARED_IMPROVER_SYSTEM_INSTRUCTION across all 4 calls
+    // 1) Byte-identical SHARED_IMPROVER_SYSTEM_INSTRUCTION and separated sharedPrefix across all 4 calls
     for (const req of recordedJson) {
       expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
-      expect(req.prompt.startsWith(sharedPrefix)).toBe(true);
-      expect(req.prompt.slice(0, sharedPrefix.length)).toBe(sharedPrefix);
+      expect(req.sharedPrefix).toBe(sharedPrefix);
+      expect(req.prompt.includes(sharedPrefix)).toBe(false);
     }
+    expect(invReq?.prompt).toBe(buildProposeRolePrompt("INV"));
+    expect(domReq?.prompt).toBe(buildProposeRolePrompt("DOM"));
+    expect(composeReq?.prompt.startsWith("## Probe Comparison")).toBe(true);
+    expect(reflectReq?.prompt.startsWith("## Candidate Decision & Final Rollout Observation")).toBe(
+      true,
+    );
 
     // 2) INV and DOM share exact PROPOSE_RESPONSE_SCHEMA; Compose & Reflect use their static schemas
     expect(invReq?.responseSchema).toBe(PROPOSE_RESPONSE_SCHEMA);
@@ -6048,6 +6095,8 @@ describe("14. Implicit Caching Common Prefix Byte-Exact Tests", () => {
     expect(p2).toBeDefined();
     if (p1 !== undefined && p2 !== undefined) {
       expect(p2.systemInstruction).toBe(p1.systemInstruction);
+      expect(p2.sharedPrefix).toBe(sharedPrefix);
+      expect(p2.sharedPrefix).toBe(p1.sharedPrefix);
       expect(p2.responseSchema).toBe(p1.responseSchema);
       expect(p2.prompt.startsWith(p1.prompt)).toBe(true);
       expect(p2.prompt.length).toBeGreaterThan(p1.prompt.length);
@@ -6101,6 +6150,8 @@ describe("14. Implicit Caching Common Prefix Byte-Exact Tests", () => {
     expect(c2).toBeDefined();
     if (c1 !== undefined && c2 !== undefined) {
       expect(c2.systemInstruction).toBe(c1.systemInstruction);
+      expect(c2.sharedPrefix).toBe(sharedPrefix);
+      expect(c2.sharedPrefix).toBe(c1.sharedPrefix);
       expect(c2.responseSchema).toBe(c1.responseSchema);
       expect(c2.prompt.startsWith(c1.prompt)).toBe(true);
       expect(c2.prompt.slice(c1.prompt.length)).toMatch(
@@ -6146,11 +6197,641 @@ describe("14. Implicit Caching Common Prefix Byte-Exact Tests", () => {
     expect(r2).toBeDefined();
     if (r1 !== undefined && r2 !== undefined) {
       expect(r2.systemInstruction).toBe(r1.systemInstruction);
+      expect(r2.sharedPrefix).toBe(sharedPrefix);
+      expect(r2.sharedPrefix).toBe(r1.sharedPrefix);
       expect(r2.responseSchema).toBe(r1.responseSchema);
       expect(r2.prompt.startsWith(r1.prompt)).toBe(true);
       expect(r2.prompt.slice(r1.prompt.length)).toMatch(
         /^\n\n## Validation Errors From Previous Attempt\n/,
       );
+    }
+  });
+
+  it("sends 3-turn contents via createGeminiLlmClient with byte-identical contents[0..1] across all 4 Improver roles and keeps 1-turn backward compatibility when sharedPrefix is omitted", async () => {
+    const baseHarness = createInitialHarness();
+    const baseRollout = makeSyntheticRollout();
+    const sharedPrefix = buildSharedRunContextPrefix({
+      baseHarnessVersion: 1,
+      baseHarness,
+      task: "Verify 3-turn Gemini wire payload across all 4 Improver roles.",
+      inputs: { "a.txt": "alpha" },
+      library: [],
+      baseRollout,
+    });
+    const invHookOp = makeValidHookOp("wire-3turn-hook");
+    const domPatch = makeValidSkillPatch(baseHarness.system, "wire-3turn-skill");
+
+    const capturedBodies: Record<string, unknown>[] = [];
+    const responses: unknown[] = [
+      {
+        hypothesis: "Add INV hook.",
+        patch: { rationale: "Gate output.", system: null, skillOps: [], hookOps: [invHookOp] },
+      },
+      {
+        hypothesis: "Add DOM skill.",
+        patch: domPatch,
+      },
+      {
+        decision: "ADOPT_INV",
+        reasoning: "INV hook suffices.",
+        patch: null,
+      },
+      {
+        adoptCandidate: true,
+        adoptReasoning: "INV hook helped.",
+        attributions: [
+          { changeId: "hook:wire-3turn-hook", verdict: "helped", observation: "Caught draft." },
+        ],
+        libraryAction: "NO_ENTRY",
+        libraryEntry: null,
+      },
+      { summary: "Single-turn compaction summary." },
+      { summary: "Blank sharedPrefix falls back to single-turn." },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const callIdx = capturedBodies.length;
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      capturedBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+      return makeJsonResponse({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              role: "model",
+              parts: [{ text: JSON.stringify(responses[callIdx]) }],
+            },
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 5_000,
+          cachedContentTokenCount: callIdx > 0 ? 4_200 : 0,
+          candidatesTokenCount: 80,
+          thoughtsTokenCount: 20,
+        },
+      });
+    });
+
+    const client = createGeminiLlmClient("valid-test-key", { fetch: fetchMock });
+
+    const invResult = await proposeHarness({
+      llm: client,
+      model: DEFAULT_MODEL,
+      role: "INV",
+      baseHarness,
+      sharedPrefix,
+    });
+    const domResult = await proposeHarness({
+      llm: client,
+      model: DEFAULT_MODEL,
+      role: "DOM",
+      baseHarness,
+      sharedPrefix,
+    });
+    const composeResult = await composeHarness({
+      llm: client,
+      model: DEFAULT_MODEL,
+      baseHarness,
+      sharedPrefix,
+      invResult,
+      invRollout: makeSyntheticRollout(),
+      domResult,
+      domRollout: makeSyntheticRollout(),
+    });
+    await reflectOnRollout({
+      llm: client,
+      model: DEFAULT_MODEL,
+      sharedPrefix,
+      composeResult,
+      baseRollout,
+      finalRollout: makeSyntheticRollout(),
+    });
+
+    // Backward-compatibility checks: omitted and whitespace-only sharedPrefix use 1-turn contents
+    await client.generateJson({
+      model: DEFAULT_MODEL,
+      systemInstruction: "Summarize.",
+      prompt: "Single-turn prompt without sharedPrefix",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: { summary: { type: Type.STRING } },
+        required: ["summary"],
+      },
+    });
+    await client.generateJson({
+      model: DEFAULT_MODEL,
+      systemInstruction: "Summarize.",
+      sharedPrefix: "   \n\t  ",
+      prompt: "Single-turn prompt with whitespace sharedPrefix",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: { summary: { type: Type.STRING } },
+        required: ["summary"],
+      },
+    });
+
+    expect(capturedBodies).toHaveLength(6);
+    const improverBodies = capturedBodies.slice(0, 4);
+    const serializedContents0 = new Set<string>();
+    const serializedContents1 = new Set<string>();
+    const serializedContents2 = new Set<string>();
+
+    for (const body of improverBodies) {
+      const contents = Array.isArray(body.contents) ? (body.contents as Content[]) : [];
+      expect(contents).toHaveLength(3);
+      expect(contents[0]).toEqual({ role: "user", parts: [{ text: sharedPrefix }] });
+      expect(contents[1]).toEqual({ role: "model", parts: [{ text: SHARED_PREFIX_ACK_TEXT }] });
+      expect(contents[2]?.role).toBe("user");
+      serializedContents0.add(JSON.stringify(contents[0]));
+      serializedContents1.add(JSON.stringify(contents[1]));
+      serializedContents2.add(JSON.stringify(contents[2]));
+    }
+
+    // All 4 Improver calls share byte-identical contents[0] and contents[1]; only contents[2] differs
+    const getBodyContents = (body: Record<string, unknown> | undefined): readonly Content[] =>
+      Array.isArray(body?.contents) ? (body.contents as Content[]) : [];
+    expect(serializedContents0.size).toBe(1);
+    expect(serializedContents1.size).toBe(1);
+    expect(serializedContents2.size).toBe(4);
+    expect(extractPartText(getBodyContents(improverBodies[0])[2])).toBe(
+      buildProposeRolePrompt("INV"),
+    );
+    expect(extractPartText(getBodyContents(improverBodies[1])[2])).toBe(
+      buildProposeRolePrompt("DOM"),
+    );
+    expect(
+      extractPartText(getBodyContents(improverBodies[2])[2]).startsWith("## Probe Comparison"),
+    ).toBe(true);
+    expect(
+      extractPartText(getBodyContents(improverBodies[3])[2]).startsWith(
+        "## Candidate Decision & Final Rollout Observation",
+      ),
+    ).toBe(true);
+
+    // 1-turn backward compatibility for omitted / blank sharedPrefix
+    expect(getBodyContents(capturedBodies[4])).toEqual([
+      { role: "user", parts: [{ text: "Single-turn prompt without sharedPrefix" }] },
+    ]);
+    expect(getBodyContents(capturedBodies[5])).toEqual([
+      { role: "user", parts: [{ text: "Single-turn prompt with whitespace sharedPrefix" }] },
+    ]);
+  });
+
+  it("omits duplicated baseRollout trajectory and artifacts in Compose for unchanged (!diff.hasChanges) branches", async () => {
+    const baseHarness = createInitialHarness();
+    const baseRollout = makeSyntheticRollout({
+      trajectory: "[ASSISTANT]\nBASE_ONLY_TRAJECTORY_SENTINEL_999",
+      artifacts: { "base-only.txt": "BASE_ONLY_ARTIFACT_SENTINEL_999" },
+      turns: 2,
+      toolCalls: 3,
+    });
+    const changedProbeRollout = makeSyntheticRollout({
+      trajectory: "[ASSISTANT]\nCHANGED_PROBE_TRAJECTORY_SENTINEL_777",
+      artifacts: { "probe-out.json": '{"sentinel":"CHANGED_PROBE_ARTIFACT_SENTINEL_777"}' },
+      turns: 3,
+      toolCalls: 4,
+    });
+    const sharedPrefix = buildSharedRunContextPrefix({
+      baseHarnessVersion: 1,
+      baseHarness,
+      task: "Check Compose deduplication for unchanged branches.",
+      library: [],
+      baseRollout,
+    });
+
+    const invChanged = makeProposeResult({
+      role: "INV",
+      baseHarness,
+      patch: {
+        rationale: "Add hook.",
+        system: null,
+        skillOps: [],
+        hookOps: [makeValidHookOp("dedup-inv-hook")],
+      },
+    });
+    const domUnchanged = makeProposeResult({ role: "DOM", baseHarness });
+    expect(invChanged.diff.hasChanges).toBe(true);
+    expect(domUnchanged.diff.hasChanges).toBe(false);
+
+    // Case 1: INV changed, DOM unchanged -> DOM omits baseRollout trajectory/artifacts
+    const invChangedComposeDelta = buildComposeRolePrompt({
+      invHypothesis: invChanged.hypothesis,
+      invHarness: invChanged.harness,
+      invDiff: invChanged.diff,
+      invRollout: changedProbeRollout,
+      invFallbackUsed: false,
+      domHypothesis: domUnchanged.hypothesis,
+      domHarness: domUnchanged.harness,
+      domDiff: domUnchanged.diff,
+      domRollout: baseRollout,
+      domFallbackUsed: false,
+    });
+    expect(invChangedComposeDelta).toContain('<untrusted_data kind="inv_probe_trajectory">');
+    expect(invChangedComposeDelta).toContain("CHANGED_PROBE_TRAJECTORY_SENTINEL_777");
+    expect(invChangedComposeDelta).toContain('<untrusted_data kind="inv_probe_artifacts">');
+    expect(invChangedComposeDelta).toContain("CHANGED_PROBE_ARTIFACT_SENTINEL_777");
+    expect(invChangedComposeDelta).not.toContain('kind="dom_probe_trajectory"');
+    expect(invChangedComposeDelta).not.toContain('kind="dom_probe_artifacts"');
+    expect(invChangedComposeDelta).not.toContain("BASE_ONLY_TRAJECTORY_SENTINEL_999");
+    expect(invChangedComposeDelta).not.toContain("BASE_ONLY_ARTIFACT_SENTINEL_999");
+    expect(invChangedComposeDelta).toContain(
+      "reuses Section 4 (Base Rollout Observation) from the shared run context above.",
+    );
+    expect(invChangedComposeDelta).toContain("#### Behavioral Metrics");
+
+    // Case 2: INV unchanged, DOM changed -> INV omits baseRollout trajectory/artifacts via composeHarness
+    const invUnchanged = makeProposeResult({ role: "INV", baseHarness });
+    const domChanged = makeProposeResult({
+      role: "DOM",
+      baseHarness,
+      patch: makeValidSkillPatch(baseHarness.system, "dedup-dom-skill"),
+    });
+    const { llm, recordedJson } = createScriptedLlmClient([], () =>
+      makeJsonCallResponse({
+        decision: "ADOPT_DOM",
+        reasoning: "DOM skill improved output.",
+        patch: null,
+      }),
+    );
+    const composeRes = await composeHarness({
+      llm,
+      model: DEFAULT_MODEL,
+      baseHarness,
+      sharedPrefix,
+      invResult: invUnchanged,
+      invRollout: baseRollout,
+      domResult: domChanged,
+      domRollout: changedProbeRollout,
+    });
+    expect(composeRes.decision).toBe("ADOPT_DOM");
+    expect(recordedJson).toHaveLength(1);
+    const domChangedDelta = recordedJson[0]?.prompt ?? "";
+    expect(domChangedDelta).not.toContain('kind="inv_probe_trajectory"');
+    expect(domChangedDelta).not.toContain('kind="inv_probe_artifacts"');
+    expect(domChangedDelta).not.toContain("BASE_ONLY_TRAJECTORY_SENTINEL_999");
+    expect(domChangedDelta).not.toContain("BASE_ONLY_ARTIFACT_SENTINEL_999");
+    expect(domChangedDelta).toContain('<untrusted_data kind="dom_probe_trajectory">');
+    expect(domChangedDelta).toContain('<untrusted_data kind="dom_probe_artifacts">');
+    expect(domChangedDelta).toContain("CHANGED_PROBE_TRAJECTORY_SENTINEL_777");
+    expect(domChangedDelta).toContain("CHANGED_PROBE_ARTIFACT_SENTINEL_777");
+    expect(
+      buildReflectRolePrompt({
+        composeDecision: "ADOPT_DOM",
+        composeReasoning: "DOM skill improved output.",
+        candidateHarness: domChanged.harness,
+        candidateDiff: domChanged.diff,
+        finalRollout: changedProbeRollout,
+      }),
+    ).toContain("## Candidate Decision & Final Rollout Observation");
+  });
+
+  it("shares byte-identical systemInstruction, tools, contents[0] (inlined inputs), and contents[1] across base/probe/final Solver rollouts while localizing harness.system in contents[2]", async () => {
+    const baseHarness = createInitialHarness();
+    const invHarness = makeHarness({
+      system: `${baseHarness.system}\n- INV variant rule: verify report schema strictly.`,
+    });
+    const domHarness = makeHarness({
+      system: `${baseHarness.system}\n- \`domain-guide\`: Domain checklist.`,
+      skills: {
+        "domain-guide": {
+          description: "Domain checklist.",
+          body: "Check every input record.",
+        },
+      },
+    });
+    const finalHarness = makeHarness({
+      system: `${baseHarness.system}\n- INV+DOM synthesized rule.\n- \`domain-guide\`: Domain checklist.`,
+      skills: domHarness.skills,
+    });
+
+    const task = "Analyze policy and sales data and submit report.json.";
+    const inputs = {
+      "sales.csv": "id,amount\n1,100\n2,200",
+      "policy.md": "# Policy\nAlways compute exact sums.",
+    };
+
+    const capturedBodies: Record<string, unknown>[] = [];
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const idx = capturedBodies.length;
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      capturedBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+      return makeJsonResponse({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              role: "model",
+              parts: [
+                {
+                  functionCall: {
+                    id: `cross-sub-${idx}`,
+                    name: "submit_deliverable",
+                    args: { summary: `Rollout ${idx} done.` },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 4_800,
+          cachedContentTokenCount: idx > 0 ? 4_500 : 0,
+          candidatesTokenCount: 30,
+          thoughtsTokenCount: 10,
+        },
+      });
+    });
+
+    const client = createGeminiLlmClient("valid-test-key", { fetch: fetchMock });
+    const harnesses = [baseHarness, invHarness, domHarness, finalHarness];
+
+    for (const harness of harnesses) {
+      const res = await runRollout({
+        llm: client,
+        harness,
+        task,
+        inputs,
+        model: DEFAULT_MODEL,
+      });
+      expect(res.status).toBe("submitted");
+    }
+
+    expect(capturedBodies).toHaveLength(4);
+
+    const getSolverContents = (body: Record<string, unknown> | undefined): readonly Content[] =>
+      Array.isArray(body?.contents) ? (body.contents as Content[]) : [];
+    const firstContents = getSolverContents(capturedBodies[0]);
+    const firstSystem = JSON.stringify(capturedBodies[0]?.systemInstruction);
+    const firstTools = JSON.stringify(capturedBodies[0]?.tools);
+    const firstContents0 = JSON.stringify(firstContents[0]);
+    const firstContents1 = JSON.stringify(firstContents[1]);
+
+    // Static systemInstruction matches STATIC_SOLVER_SYSTEM_INSTRUCTION
+    const sysInstructionObj = capturedBodies[0]?.systemInstruction as Content | undefined;
+    expect(extractPartText(sysInstructionObj)).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+
+    const contents2Set = new Set<string>();
+    for (let i = 0; i < harnesses.length; i += 1) {
+      const body = capturedBodies[i];
+      const contents = getSolverContents(body);
+      expect(contents).toHaveLength(3);
+      expect(JSON.stringify(body?.systemInstruction)).toBe(firstSystem);
+      expect(JSON.stringify(body?.tools)).toBe(firstTools);
+      expect(JSON.stringify(contents[0])).toBe(firstContents0);
+      expect(JSON.stringify(contents[1])).toBe(firstContents1);
+      expect(contents[1]).toEqual(SOLVER_CONTEXT_ACK_CONTENT);
+
+      const c0Text = extractPartText(contents[0]);
+      expect(c0Text).toContain('<untrusted_data name="policy.md">');
+      expect(c0Text).toContain('<untrusted_data name="sales.csv">');
+
+      const c2Text = extractPartText(contents[2]);
+      expect(c2Text).toContain("<harness_instructions>");
+      expect(c2Text).toContain(harnesses[i]?.system ?? "");
+      expect(c2Text).toContain("</harness_instructions>");
+      contents2Set.add(JSON.stringify(contents[2]));
+    }
+
+    // All 4 rollouts had distinct variable harness instructions strictly localized in contents[2]
+    expect(contents2Set.size).toBe(4);
+  });
+
+  it("enforces Solver pre-inlining file/total boundaries, escapes untrusted closing tags, and serves omitted files via read_input", async () => {
+    expect(DEFAULT_MAX_INLINE_INPUT_FILE_CHARS).toBe(24_000);
+    expect(DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS).toBe(48_000);
+
+    // 1) Exact single-file boundary (24,000 inlined vs 24,001 omitted)
+    const exactFileContent = "E".repeat(DEFAULT_MAX_INLINE_INPUT_FILE_CHARS);
+    const overFileContent = "O".repeat(DEFAULT_MAX_INLINE_INPUT_FILE_CHARS + 1);
+    const singleBoundary = buildInitialUserContent("Boundary test", {
+      "over-24k.txt": overFileContent,
+      "exact-24k.txt": exactFileContent,
+    });
+    const singleText = extractPartText(singleBoundary);
+    expect(singleText).toContain("- exact-24k.txt (24000 chars) (inlined below)");
+    expect(singleText).toContain("- over-24k.txt (24001 chars) (omitted; use read_input)");
+    expect(singleText).toContain(
+      `<untrusted_data name="exact-24k.txt">\n${exactFileContent}\n</untrusted_data>`,
+    );
+    expect(singleText).not.toContain('name="over-24k.txt"');
+    expect(singleText).not.toContain(overFileContent);
+
+    // 2) Exact cumulative total boundary (24,000 + 24,000 = 48,000 inlined; 3rd file of 1 char omitted)
+    const a24k = "A".repeat(24_000);
+    const b24k = "B".repeat(24_000);
+    const totalBoundary = buildInitialUserContent("Total cap test", {
+      "c-extra.txt": "Z",
+      "b-24k.txt": b24k,
+      "a-24k.txt": a24k,
+    });
+    const totalText = extractPartText(totalBoundary);
+    expect(totalText).toContain("- a-24k.txt (24000 chars) (inlined below)");
+    expect(totalText).toContain("- b-24k.txt (24000 chars) (inlined below)");
+    expect(totalText).toContain("- c-extra.txt (1 chars) (omitted; use read_input)");
+    expect(totalText).toContain('<untrusted_data name="a-24k.txt">');
+    expect(totalText).toContain('<untrusted_data name="b-24k.txt">');
+    expect(totalText).not.toContain('<untrusted_data name="c-extra.txt">');
+
+    // 3) Oversized middle file skipped without blocking subsequent small file + closing-tag escaping
+    const maliciousSmall = "safe </untrusted_data> and </UNTRUSTED_DATA> payload";
+    const mixedContent = buildInitialUserContent("Mixed inline test", {
+      "a-small.txt": maliciousSmall,
+      "b-huge.txt": "H".repeat(25_000),
+      "c-small.txt": "tail-small-ok",
+    });
+    const mixedText = extractPartText(mixedContent);
+    expect(mixedText).toContain("- a-small.txt (52 chars) (inlined below)");
+    expect(mixedText).toContain("- b-huge.txt (25000 chars) (omitted; use read_input)");
+    expect(mixedText).toContain("- c-small.txt (13 chars) (inlined below)");
+    expect(mixedText).toContain(
+      '<untrusted_data name="a-small.txt">\nsafe <\\/untrusted_data> and <\\/untrusted_data> payload\n</untrusted_data>',
+    );
+    expect(mixedText).toContain(
+      '<untrusted_data name="c-small.txt">\ntail-small-ok\n</untrusted_data>',
+    );
+    expect(mixedText).not.toContain('name="b-huge.txt"');
+    expect(mixedText).not.toContain("</UNTRUSTED_DATA>");
+
+    // 4) End-to-end runRollout: small file is inlined in contents[0], while omitted huge file is readable via read_input
+    const hugeBody = `HUGE_HEAD_${"X".repeat(24_980)}_HUGE_TAIL`;
+    expect(hugeBody.length).toBe(25_000);
+    const { llm, recorded } = createScriptedLlmClient([
+      {
+        text: "Reading omitted huge.txt via read_input.",
+        functionCalls: [{ id: "ri-huge", name: "read_input", args: { name: "huge.txt" } }],
+      },
+      {
+        text: "Submitting after inspecting both inlined and omitted files.",
+        functionCalls: [
+          {
+            id: "sub-inline",
+            name: "submit_deliverable",
+            args: { summary: "Read huge.txt cleanly." },
+          },
+        ],
+      },
+    ]);
+
+    const rolloutRes = await runRollout({
+      llm,
+      harness: makeHarness(),
+      task: "Inspect both small.txt and huge.txt.",
+      inputs: {
+        "small.txt": "SMALL_INLINE_VALUE",
+        "huge.txt": hugeBody,
+      },
+      model: DEFAULT_MODEL,
+    });
+
+    expect(rolloutRes.status).toBe("submitted");
+    const c0Text = extractPartText(recorded[0]?.contentsSnapshot[0]);
+    expect(c0Text).toContain("- small.txt (18 chars) (inlined below)");
+    expect(c0Text).toContain("- huge.txt (25000 chars) (omitted; use read_input)");
+    expect(c0Text).toContain(
+      '<untrusted_data name="small.txt">\nSMALL_INLINE_VALUE\n</untrusted_data>',
+    );
+    expect(c0Text).not.toContain("HUGE_HEAD_");
+
+    const readResp = extractFunctionResponses(recorded[1]?.contentsSnapshot.at(-1))[0];
+    expect(readResp?.response).toEqual({
+      output: {
+        name: "huge.txt",
+        content: hugeBody.slice(0, 20_000),
+        truncated: true,
+        totalChars: 25_000,
+      },
+    });
+  });
+
+  it("protects head 3 turns (task+inputs / ack / harness) in both Phase A and Phase B compaction (direct & LLM)", async () => {
+    const harness = makeHarness();
+    const head0 = buildInitialUserContent("Head 3-turn compaction protection test", {
+      "inlined-doc.txt": "INLINED_PREFIX_DATA_".repeat(1_000),
+    });
+    const head1 = SOLVER_CONTEXT_ACK_CONTENT;
+    const head2 = buildHarnessInstructionsContent(harness);
+    const expectedHead = [head0, head1, head2];
+
+    expect(SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS).toBe(3);
+
+    // 1) Phase A compaction on 3-turn-prefixed contents WITHOUT explicit limits (auto-detection)
+    const bigReadOutput = `PA_HEAD_${"R".repeat(19_980)}_PA_TAIL`;
+    const phaseA3TurnContents: Content[] = [
+      ...expectedHead,
+      ...Array.from({ length: 8 }, (_, idx): Content[] => [
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: { id: `pa3-${idx}`, name: "read_input", args: { name: `f${idx}.txt` } },
+              thoughtSignature: `pa3-sig-${idx}`,
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: `pa3-${idx}`,
+                name: "read_input",
+                response: {
+                  output: {
+                    name: `f${idx}.txt`,
+                    content: bigReadOutput,
+                    truncated: false,
+                    totalChars: bigReadOutput.length,
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ]).flat(),
+    ];
+
+    const phaseARes = compactShortTermMemoryIfNeeded(phaseA3TurnContents, 0);
+    expect(phaseARes.compacted).toBe(true);
+    expect(phaseARes.phase).toBe("phase_a");
+    expect(phaseARes.contents).toHaveLength(phaseA3TurnContents.length);
+    expect(phaseARes.contents.slice(0, 3)).toEqual(expectedHead);
+    // Earlier read_input (index 4 = turn 1 user response) compacted, tail turns untouched
+    const compactedTurn1Resp = extractFunctionResponses(phaseARes.contents[4])[0];
+    const compactedTurn1Out = isPlainObject(compactedTurn1Resp?.response)
+      ? compactedTurn1Resp.response.output
+      : undefined;
+    expect(isPlainObject(compactedTurn1Out) && compactedTurn1Out.compacted).toBe(true);
+    // Strict user/model role alternation maintained
+    for (let i = 0; i < phaseARes.contents.length; i += 1) {
+      expect(phaseARes.contents[i]?.role).toBe(i % 2 === 0 ? "user" : "model");
+    }
+
+    // 2) Phase B compaction (deterministic + LLM) on 3-turn-prefixed contents
+    const phaseB3TurnContents: Content[] = [
+      ...expectedHead,
+      ...Array.from({ length: 4 }, (_, idx): Content[] => [
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: {
+                id: `pb3-${idx}`,
+                name: "write_artifact",
+                args: { name: "draft.txt", content: `V${idx}_`.padEnd(45_000, "W") },
+              },
+              thoughtSignature: `pb3-sig-${idx}`,
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: `pb3-${idx}`,
+                name: "write_artifact",
+                response: { output: { name: "draft.txt", chars: 45_000, overwritten: idx > 0 } },
+              },
+            },
+          ],
+        },
+      ]).flat(),
+    ];
+
+    const detPhaseBRes = compactShortTermMemoryIfNeeded(phaseB3TurnContents, 0);
+    expect(detPhaseBRes.compacted).toBe(true);
+    expect(detPhaseBRes.phase).toBe("phase_b");
+    // 3 protected head + 2 summary pair + 4 preserved tail = 9
+    expect(detPhaseBRes.contents).toHaveLength(9);
+    expect(detPhaseBRes.contents.slice(0, 3)).toEqual(expectedHead);
+    expect(detPhaseBRes.contents[3]?.role).toBe("model");
+    expect(detPhaseBRes.contents[4]?.role).toBe("user");
+    expect(detPhaseBRes.contents[5]?.parts?.[0]?.thoughtSignature).toBe("pb3-sig-2");
+    expect(detPhaseBRes.contents[7]?.parts?.[0]?.thoughtSignature).toBe("pb3-sig-3");
+    for (let i = 0; i < detPhaseBRes.contents.length; i += 1) {
+      expect(detPhaseBRes.contents[i]?.role).toBe(i % 2 === 0 ? "user" : "model");
+    }
+
+    const { llm: phaseBLlm } = createScriptedLlmClient([], () =>
+      makeJsonCallResponse({ summary: "Drafted v0 and v1 of draft.txt." }),
+    );
+    const llmPhaseBRes = await compactShortTermMemoryWithLlm({
+      contents: phaseB3TurnContents,
+      compactionCount: 0,
+      llm: phaseBLlm,
+      model: DEFAULT_MODEL,
+    });
+    expect(llmPhaseBRes.compacted).toBe(true);
+    expect(llmPhaseBRes.phase).toBe("phase_b");
+    expect(llmPhaseBRes.summarySource).toBe("llm");
+    expect(llmPhaseBRes.contents).toHaveLength(9);
+    expect(llmPhaseBRes.contents.slice(0, 3)).toEqual(expectedHead);
+    expect(extractPartText(llmPhaseBRes.contents[3])).toBe(
+      "[Compacted earlier turns 1..2]\nDrafted v0 and v1 of draft.txt.",
+    );
+    expect(extractPartText(llmPhaseBRes.contents[1])).toBe(SOLVER_CONTEXT_ACK_TEXT);
+    for (let i = 0; i < llmPhaseBRes.contents.length; i += 1) {
+      expect(llmPhaseBRes.contents[i]?.role).toBe(i % 2 === 0 ? "user" : "model");
     }
   });
 });

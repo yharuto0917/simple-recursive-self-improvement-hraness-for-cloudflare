@@ -34,6 +34,9 @@ export interface RecordedGeminiRequest {
   readonly improverRole: ImproverRoleKind | null;
   readonly systemInstruction: string;
   readonly prompt: string;
+  readonly sharedPrefix: string | null;
+  readonly rolePrompt: string | null;
+  readonly harnessInstructions: string | null;
   readonly taskPrompt: string | null;
   readonly turnIndex: number;
   readonly rawBody: Readonly<Record<string, unknown>>;
@@ -160,6 +163,35 @@ function extractTextFromPartsContainer(container: unknown): string {
     }
   }
   return text;
+}
+
+function isThreeTurnJsonContents(contents: readonly unknown[]): boolean {
+  if (contents.length !== 3) {
+    return false;
+  }
+  const [c0, c1, c2] = contents;
+  if (!isRecord(c0) || !isRecord(c1) || !isRecord(c2)) {
+    return false;
+  }
+  return c0.role === "user" && c1.role === "model" && c2.role === "user";
+}
+
+function hasThreeTurnSolverPrefix(contents: readonly unknown[]): boolean {
+  if (contents.length < 3) {
+    return false;
+  }
+  const [c0, c1, c2] = contents;
+  if (!isRecord(c0) || !isRecord(c1) || !isRecord(c2)) {
+    return false;
+  }
+  if (c0.role !== "user" || c1.role !== "model" || c2.role !== "user") {
+    return false;
+  }
+  const c1Parts = Array.isArray(c1.parts) ? c1.parts : [];
+  const c2Parts = Array.isArray(c2.parts) ? c2.parts : [];
+  const c1HasCall = c1Parts.some((p) => isRecord(p) && p.functionCall !== undefined);
+  const c2HasResp = c2Parts.some((p) => isRecord(p) && p.functionResponse !== undefined);
+  return !c1HasCall && !c2HasResp;
 }
 
 export function extractModelFromGeminiUrl(url: string): string {
@@ -455,10 +487,38 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
         : undefined;
       const kind: GeminiRequestKind =
         generationConfig?.responseMimeType === "application/json" ? "json" : "tool-turn";
-      const prompt = extractTextFromPartsContainer(contents[0]);
-      const improverRole = kind === "json" ? detectImproverRole(prompt) : null;
-      const taskPrompt = extractTaskPrompt(kind, prompt);
-      const turnIndex = kind === "tool-turn" ? Math.floor(Math.max(0, contents.length - 1) / 2) : 0;
+
+      let prompt: string;
+      let sharedPrefix: string | null = null;
+      let rolePrompt: string | null = null;
+      let harnessInstructions: string | null = null;
+      let improverRole: ImproverRoleKind | null = null;
+      let taskPrompt: string | null = null;
+      let turnIndex = 0;
+
+      if (kind === "json") {
+        if (isThreeTurnJsonContents(contents)) {
+          sharedPrefix = extractTextFromPartsContainer(contents[0]);
+          rolePrompt = extractTextFromPartsContainer(contents[2]);
+          prompt = `${sharedPrefix}\n\n${rolePrompt}`;
+          improverRole = detectImproverRole(rolePrompt);
+          taskPrompt = extractTaskPrompt(kind, sharedPrefix);
+        } else {
+          prompt = extractTextFromPartsContainer(contents[0]);
+          rolePrompt = prompt;
+          improverRole = detectImproverRole(prompt);
+          taskPrompt = extractTaskPrompt(kind, prompt);
+        }
+      } else {
+        prompt = extractTextFromPartsContainer(contents[0]);
+        taskPrompt = extractTaskPrompt(kind, prompt);
+        if (hasThreeTurnSolverPrefix(contents)) {
+          harnessInstructions = extractTextFromPartsContainer(contents[2]);
+          turnIndex = Math.floor(Math.max(0, contents.length - 3) / 2);
+        } else {
+          turnIndex = Math.floor(Math.max(0, contents.length - 1) / 2);
+        }
+      }
 
       const req: RecordedGeminiRequest = {
         index: recorded.length,
@@ -470,6 +530,9 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
         improverRole,
         systemInstruction,
         prompt,
+        sharedPrefix,
+        rolePrompt,
+        harnessInstructions,
         taskPrompt,
         turnIndex,
         rawBody,

@@ -19,6 +19,7 @@ import {
   type LlmJsonResponse,
   type LlmToolTurnRequest,
   type LlmToolTurnResponse,
+  SHARED_PREFIX_ACK_TEXT,
 } from "./types";
 import { extractTokenUsage } from "./usage";
 
@@ -46,6 +47,7 @@ export {
   DEFAULT_GEMINI_RETRY_OPTIONS,
   DEFAULT_GEMINI_RETRY_STATUS_CODES,
   DEFAULT_GEMINI_TIMEOUT_MS,
+  SHARED_PREFIX_ACK_TEXT,
 } from "./types";
 export {
   combineRunTokenUsage,
@@ -183,11 +185,20 @@ export function createGeminiLlmClient(
         ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
       };
 
+      const contents: Content[] =
+        req.sharedPrefix !== undefined && req.sharedPrefix.trim().length > 0
+          ? [
+              { role: "user", parts: [{ text: req.sharedPrefix }] },
+              { role: "model", parts: [{ text: SHARED_PREFIX_ACK_TEXT }] },
+              { role: "user", parts: [{ text: req.prompt }] },
+            ]
+          : [{ role: "user", parts: [{ text: req.prompt }] }];
+
       let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
       try {
         response = await ai.models.generateContent({
           model: req.model,
-          contents: [{ role: "user", parts: [{ text: req.prompt }] }],
+          contents,
           config,
         });
       } catch (error: unknown) {

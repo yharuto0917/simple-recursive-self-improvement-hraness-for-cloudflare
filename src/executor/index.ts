@@ -9,12 +9,15 @@ import { type LlmToolTurnRequest, summarizeTokenUsages, type TokenUsage } from "
 import { compactShortTermMemoryWithLlm } from "./compaction";
 import {
   buildArtifactsRecord,
+  buildHarnessInstructionsContent,
   buildInitialUserContent,
   compareStrings,
   createFunctionResponsePart,
   createVirtualWorkspace,
   EXECUTOR_FUNCTION_DECLARATIONS,
   executeStandardTool,
+  SOLVER_CONTEXT_ACK_CONTENT,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
 } from "./tools";
 import {
   buildFinishNudgeText,
@@ -31,11 +34,19 @@ import {
   type RolloutResult,
   type RolloutStatus,
   type RunRolloutParams,
+  SHORT_TERM_MEMORY_LIMITS,
   type TrajectoryEvent,
 } from "./types";
 
 export { compactShortTermMemoryIfNeeded, compactShortTermMemoryWithLlm } from "./compaction";
-export { EXECUTOR_FUNCTION_DECLARATIONS } from "./tools";
+export {
+  buildHarnessInstructionsContent,
+  buildInitialUserContent,
+  EXECUTOR_FUNCTION_DECLARATIONS,
+  SOLVER_CONTEXT_ACK_CONTENT,
+  SOLVER_CONTEXT_ACK_TEXT,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
+} from "./tools";
 export type {
   CompactionLimits,
   CompactionPhase,
@@ -43,12 +54,18 @@ export type {
   CompactShortTermMemoryResult,
   CompactShortTermMemoryWithLlmParams,
   CompactShortTermMemoryWithLlmResult,
+  InlineInputOptions,
   RolloutMetrics,
   RolloutResult,
   RolloutStatus,
   RunRolloutParams,
 } from "./types";
-export { EXECUTOR_LIMITS, SHORT_TERM_MEMORY_LIMITS } from "./types";
+export {
+  DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
+  DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
+  EXECUTOR_LIMITS,
+  SHORT_TERM_MEMORY_LIMITS,
+} from "./types";
 
 const ALREADY_SUBMITTED_ERROR = "Deliverable already submitted";
 const HOOK_BLOCK_LIMIT_EXCEEDED_LOG = `[HOOK BLOCK] Maximum beforeFinish block limit (${EXECUTOR_LIMITS.MAX_FINISH_HOOK_BLOCKS}) reached; terminating rollout.`;
@@ -57,8 +74,17 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
   const maxToolTurns = params.maxToolTurns ?? RUNTIME_CONFIG_LIMITS.DEFAULT_MAX_TOOL_TURNS;
   const workspace = createVirtualWorkspace(params.inputs, params.harness.skills);
 
-  const initialUserContent = buildInitialUserContent(params.task, workspace.sortedInputEntries);
-  let contents: readonly Content[] = [initialUserContent];
+  const initialUserContent = buildInitialUserContent(
+    params.task,
+    workspace.sortedInputEntries,
+    params.inlineInputOptions,
+  );
+  const harnessInstructionsContent = buildHarnessInstructionsContent(params.harness);
+  let contents: readonly Content[] = [
+    initialUserContent,
+    SOLVER_CONTEXT_ACK_CONTENT,
+    harnessInstructionsContent,
+  ];
 
   const succeededTools = new Set<ToolName>();
   const trajectoryEvents: TrajectoryEvent[] = [];
@@ -96,6 +122,9 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
       compactionCount,
       llm: params.llm,
       model: params.compactionModel ?? params.model,
+      limits: {
+        preserveHeadContents: SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS,
+      },
     });
     if (compacted.llmUsage !== undefined) {
       tokenUsages.push(compacted.llmUsage);
@@ -107,7 +136,7 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
 
     const request: LlmToolTurnRequest = {
       model: params.model,
-      systemInstruction: params.harness.system,
+      systemInstruction: STATIC_SOLVER_SYSTEM_INSTRUCTION,
       contents: [...contents],
       functionDeclarations: EXECUTOR_FUNCTION_DECLARATIONS,
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),

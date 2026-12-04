@@ -9,6 +9,7 @@ import type {
   RunDetailResponse,
   RunSummary,
 } from "../src/agent";
+import { SOLVER_CONTEXT_ACK_TEXT, STATIC_SOLVER_SYSTEM_INSTRUCTION } from "../src/executor";
 import {
   applyPatchAndValidate,
   createInitialHarness,
@@ -21,16 +22,16 @@ import type { ComposeResult, LibraryEntryInput } from "../src/improver";
 import {
   combineRunTokenUsage,
   mergeTokenUsageSummaries,
+  SHARED_PREFIX_ACK_TEXT,
   summarizeTokenUsages,
   type TokenUsageSummary,
 } from "../src/llm";
-import { SHARED_IMPROVER_SYSTEM_INSTRUCTION } from "../src/prompts";
+import { buildProposeRolePrompt, SHARED_IMPROVER_SYSTEM_INSTRUCTION } from "../src/prompts";
 import {
   buildGeminiErrorResponse,
   buildGeminiJsonResponse,
   buildGeminiToolTurnResponse,
   createDeferredGate,
-  extractSharedPrefixFromImproverPrompt,
   type GeminiUsageMetadata,
   installGeminiFetchMock,
   type RecordedGeminiRequest,
@@ -169,10 +170,10 @@ function summarizeMeta(usages: readonly GeminiUsageMetadata[]): TokenUsageSummar
 }
 
 function classifyRolloutStage(
-  systemInstruction: string,
+  harnessInstructions: string,
 ): "base" | "probe-inv" | "probe-dom" | "final" {
-  const hasInv = systemInstruction.includes(INV_SYSTEM_MARKER);
-  const hasDom = systemInstruction.includes(V2_SKILL_KEY);
+  const hasInv = harnessInstructions.includes(INV_SYSTEM_MARKER);
+  const hasDom = harnessInstructions.includes(V2_SKILL_KEY);
   if (hasInv && hasDom) {
     return "final";
   }
@@ -303,7 +304,7 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
 
       if (req.taskPrompt === task1Prompt) {
         if (req.kind === "tool-turn") {
-          const stage = classifyRolloutStage(req.systemInstruction);
+          const stage = classifyRolloutStage(req.harnessInstructions ?? "");
           switch (stage) {
             case "base": {
               if (req.turnIndex === 0) {
@@ -604,7 +605,7 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     const run1Summary = runsList.body.runs.find((r) => r.runId === run1.runId);
     expect(run1Summary?.tokenUsage).toEqual(expectedTask1Total);
 
-    // 7. Verify exact systemInstruction & shared prefix match across Task 1 INV / DOM / Compose / Reflect
+    // 7. Verify exact systemInstruction, 3-turn contents[0..1] byte-exact match, and sequential Step 2 order across Task 1 INV / DOM / Compose / Reflect
     const task1ImproverReqs = geminiMock.requests.filter(
       (r) => r.taskPrompt === task1Prompt && r.kind === "json",
     );
@@ -626,30 +627,62 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     expect(composeReq).toBeDefined();
     expect(reflectReq).toBeDefined();
 
+    // Step 2 sequential cache-warming order: propose-inv executes before propose-dom
+    expect((invReq?.index ?? Number.MAX_SAFE_INTEGER) < (domReq?.index ?? -1)).toBe(true);
+
+    const expectedSharedPrefix = invReq?.sharedPrefix ?? "";
+    expect(expectedSharedPrefix.length).toBeGreaterThan(0);
+    const expectedTurn0Json = JSON.stringify(invReq?.contents[0]);
+    const expectedTurn1Json = JSON.stringify(invReq?.contents[1]);
+    const roleDeltaSet = new Set<string>();
+
     for (const req of [invReq, domReq, composeReq, reflectReq]) {
       expect(req?.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
+      expect(req?.contents).toHaveLength(3);
+      expect(req?.sharedPrefix).toBe(expectedSharedPrefix);
+      expect(JSON.stringify(req?.contents[0])).toBe(expectedTurn0Json);
+      expect(JSON.stringify(req?.contents[1])).toBe(expectedTurn1Json);
+      expect(req?.contents[1]).toEqual({
+        role: "model",
+        parts: [{ text: SHARED_PREFIX_ACK_TEXT }],
+      });
+      roleDeltaSet.add(JSON.stringify(req?.contents[2]));
     }
-
-    const invPrefix = extractSharedPrefixFromImproverPrompt(invReq?.prompt ?? "", "inv");
-    const domPrefix = extractSharedPrefixFromImproverPrompt(domReq?.prompt ?? "", "dom");
-    const composePrefix = extractSharedPrefixFromImproverPrompt(
-      composeReq?.prompt ?? "",
-      "compose",
-    );
-    const reflectPrefix = extractSharedPrefixFromImproverPrompt(
-      reflectReq?.prompt ?? "",
-      "reflect",
-    );
-    expect(invPrefix.length).toBeGreaterThan(0);
-    expect(domPrefix).toBe(invPrefix);
-    expect(composePrefix).toBe(invPrefix);
-    expect(reflectPrefix).toBe(invPrefix);
-    expect(composeReq?.prompt.startsWith(`${invPrefix}\n\n## Probe Comparison`)).toBe(true);
+    expect(roleDeltaSet.size).toBe(4);
+    expect(invReq?.rolePrompt).toBe(buildProposeRolePrompt("INV"));
+    expect(domReq?.rolePrompt).toBe(buildProposeRolePrompt("DOM"));
+    expect(composeReq?.rolePrompt?.startsWith("## Probe Comparison")).toBe(true);
     expect(
-      reflectReq?.prompt.startsWith(
-        `${invPrefix}\n\n## Candidate Decision & Final Rollout Observation`,
-      ),
+      reflectReq?.rolePrompt?.startsWith("## Candidate Decision & Final Rollout Observation"),
     ).toBe(true);
+
+    // 7b. Verify Solver cross-rollout prefix sharing across base / probe-inv / probe-dom / final
+    const task1SolverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === task1Prompt && r.kind === "tool-turn",
+    );
+    expect(task1SolverReqs).toHaveLength(8);
+    const firstSolverToolsJson = JSON.stringify(task1SolverReqs[0]?.rawBody.tools);
+    const firstSolverC0Json = JSON.stringify(task1SolverReqs[0]?.contents[0]);
+    const firstSolverC1Json = JSON.stringify(task1SolverReqs[0]?.contents[1]);
+    const distinctHarnessInstructions = new Set<string>();
+
+    for (const req of task1SolverReqs) {
+      expect(req.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+      expect(JSON.stringify(req.rawBody.tools)).toBe(firstSolverToolsJson);
+      expect(JSON.stringify(req.contents[0])).toBe(firstSolverC0Json);
+      expect(JSON.stringify(req.contents[1])).toBe(firstSolverC1Json);
+      expect(req.contents[1]).toEqual({
+        role: "model",
+        parts: [{ text: SOLVER_CONTEXT_ACK_TEXT }],
+      });
+      expect(req.prompt).toContain(
+        '<untrusted_data name="input.json">\n{"items":[1,2,3]}\n</untrusted_data>',
+      );
+      expect(req.harnessInstructions).toContain("<harness_instructions>");
+      distinctHarnessInstructions.add(req.harnessInstructions ?? "");
+    }
+    // 4 distinct harnesses across base, probe-inv, probe-dom, and final localized solely in contents[2]
+    expect(distinctHarnessInstructions.size).toBe(4);
 
     // 8. Verify Task 1 v1 -> v2 adoption, library commit, and final-rollout deliverable transfer
     expect(run1.decision).toBe("adopt");
@@ -667,7 +700,7 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     expect(run1.deliverable?.artifacts["output.json"]).toBe('{"status":"ok","count":3}');
     expect(run1.deliverable?.metrics.loadedSkills).toEqual([V2_SKILL_KEY]);
 
-    // 9. Verify Task 2 started on v2 harness and received Task 1's library lesson in Improver prompts
+    // 9. Verify Task 2 started on v2 harness and received Task 1's library lesson in Improver sharedPrefix
     expect(run2.baseHarnessVersion).toBe(2);
     expect(run2.finalHarnessVersion).toBe(2);
     expect(run2.decision).toBe("keep_base");
@@ -677,18 +710,21 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
       (r) => r.taskPrompt === task2Prompt && r.kind === "tool-turn",
     );
     expect(task2SolverReqs).toHaveLength(1);
-    expect(task2SolverReqs[0]?.systemInstruction).toBe(expectedV2Harness.system);
+    expect(task2SolverReqs[0]?.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+    expect(task2SolverReqs[0]?.harnessInstructions).toContain("<harness_instructions>");
+    expect(task2SolverReqs[0]?.harnessInstructions).toContain(expectedV2Harness.system);
 
     const task2ImproverReqs = geminiMock.requests.filter(
       (r) => r.taskPrompt === task2Prompt && r.kind === "json",
     );
-    expect(task2ImproverReqs.map((r) => r.improverRole).sort()).toEqual(["dom", "inv"]);
+    expect(task2ImproverReqs.map((r) => r.improverRole)).toEqual(["inv", "dom"]);
     for (const req of task2ImproverReqs) {
       expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
-      expect(req.prompt).toContain("## 1. Base Harness (v2)");
-      expect(req.prompt).toContain(TASK1_LIBRARY_ENTRY.cue);
-      expect(req.prompt).toContain(TASK1_LIBRARY_ENTRY.lesson);
-      expect(req.prompt).toContain(TASK1_LIBRARY_ENTRY.evidence);
+      expect(req.contents).toHaveLength(3);
+      expect(req.sharedPrefix).toContain("## 1. Base Harness (v2)");
+      expect(req.sharedPrefix).toContain(TASK1_LIBRARY_ENTRY.cue);
+      expect(req.sharedPrefix).toContain(TASK1_LIBRARY_ENTRY.lesson);
+      expect(req.sharedPrefix).toContain(TASK1_LIBRARY_ENTRY.evidence);
     }
 
     // 10. Verify GET /domains/:d/harness and GET /domains/:d/library
@@ -782,11 +818,108 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     expect(runDone.status).toBe("completed");
     expect(observedReadInputChars).toBe(largeContent.length);
 
+    // >24,000-char file is omitted from initial Solver message and fetched via read_input
+    const solverReqs = geminiMock.requests.filter((r) => r.kind === "tool-turn");
+    expect(solverReqs).toHaveLength(2);
+    expect(solverReqs[0]?.prompt).toContain(
+      `- large-input.txt (${largeContent.length} chars) (omitted; use read_input)`,
+    );
+    expect(solverReqs[0]?.prompt).not.toContain('name="large-input.txt"');
+
     const improverReqs = geminiMock.requests.filter((r) => r.kind === "json");
     expect(improverReqs).toHaveLength(2);
     for (const req of improverReqs) {
-      expect(req.prompt).toContain(`- large-input.txt (${largeContent.length} chars)`);
+      expect(req.sharedPrefix).toContain(`- large-input.txt (${largeContent.length} chars)`);
     }
+  });
+
+  it("executes Step 2 propose-inv to completion before starting propose-dom (sequential cache-warming gate)", async () => {
+    const domain = uniqueDomain("e2e-step2-sequential");
+    const invGate = createDeferredGate();
+    const events: string[] = [];
+    const usageMeta: GeminiUsageMetadata = {
+      promptTokenCount: 2_500,
+      cachedContentTokenCount: 0,
+      candidatesTokenCount: 40,
+      thoughtsTokenCount: 10,
+    };
+
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using geminiMock = installGeminiFetchMock(async (req) => {
+      if (req.kind === "tool-turn") {
+        return buildGeminiToolTurnResponse({
+          text: "Submitting base rollout.",
+          functionCalls: [
+            { id: "seq-sub", name: "submit_deliverable", args: { summary: "Base complete." } },
+          ],
+          usageMetadata: usageMeta,
+        });
+      }
+
+      if (req.improverRole === "inv") {
+        events.push("inv:start");
+        await invGate.wait();
+        events.push("inv:end");
+        return buildGeminiJsonResponse(
+          {
+            hypothesis: "No INV edits needed.",
+            patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
+          },
+          usageMeta,
+        );
+      }
+
+      if (req.improverRole === "dom") {
+        events.push("dom:start");
+        events.push("dom:end");
+        return buildGeminiJsonResponse(
+          {
+            hypothesis: "No DOM edits needed.",
+            patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
+          },
+          { ...usageMeta, cachedContentTokenCount: 2_200 },
+        );
+      }
+
+      throw new Error(`Unexpected role: ${String(req.improverRole)}`);
+    });
+    geminiMock.trackGate(invGate);
+
+    const post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "step2-seq-task",
+      prompt: "Verify Step 2 runs propose-inv strictly before propose-dom.",
+    });
+    expect(post.res.status).toBe(202);
+
+    // Wait until propose-inv enters its Gemini fetch and hold it open
+    await invGate.entered;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 60);
+    });
+
+    // While propose-inv is still in flight, propose-dom MUST NOT have been invoked
+    expect(events).toEqual(["inv:start"]);
+    expect(geminiMock.requests.some((r) => r.improverRole === "dom")).toBe(false);
+
+    // Release propose-inv -> propose-dom runs after propose-inv finishes
+    invGate.release();
+
+    const runDone = await waitForRunTerminal(domain, post.body.runId, {
+      expectedStatus: "completed",
+    });
+    const instances = await introspector.get();
+    expect(instances).toHaveLength(1);
+    await instances[0]?.waitForStatus("complete");
+
+    expect(runDone.status).toBe("completed");
+    expect(events).toEqual(["inv:start", "inv:end", "dom:start", "dom:end"]);
+
+    const invReq = geminiMock.requests.find((r) => r.improverRole === "inv");
+    const domReq = geminiMock.requests.find((r) => r.improverRole === "dom");
+    expect(invReq?.contents).toHaveLength(3);
+    expect(domReq?.contents).toHaveLength(3);
+    expect(JSON.stringify(domReq?.contents[0])).toBe(JSON.stringify(invReq?.contents[0]));
+    expect(JSON.stringify(domReq?.contents[1])).toBe(JSON.stringify(invReq?.contents[1]));
   });
 });
 
@@ -830,7 +963,7 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
     using geminiMock = installGeminiFetchMock((req) => {
       if (req.kind === "tool-turn") {
-        const stage = classifyRolloutStage(req.systemInstruction);
+        const stage = classifyRolloutStage(req.harnessInstructions ?? "");
         if (stage === "base") {
           return buildGeminiToolTurnResponse({
             text: "Base rollout succeeded cleanly.",
@@ -916,6 +1049,17 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
     expect(geminiMock.requests.some((r) => r.improverRole === "reflect")).toBe(false);
     expect(geminiMock.requests.filter((r) => r.kind === "tool-turn")).toHaveLength(2); // base + probe-inv only
     expect(geminiMock.requests.filter((r) => r.kind === "json")).toHaveLength(3); // inv + dom + compose only
+
+    // DOM had !diff.hasChanges -> Compose role delta must NOT duplicate baseRollout trajectory/artifacts for DOM
+    const composeReq = geminiMock.requests.find((r) => r.improverRole === "compose");
+    expect(composeReq?.contents).toHaveLength(3);
+    expect(composeReq?.rolePrompt).toContain('<untrusted_data kind="inv_probe_trajectory">');
+    expect(composeReq?.rolePrompt).toContain('<untrusted_data kind="inv_probe_artifacts">');
+    expect(composeReq?.rolePrompt).not.toContain('kind="dom_probe_trajectory"');
+    expect(composeReq?.rolePrompt).not.toContain('kind="dom_probe_artifacts"');
+    expect(composeReq?.rolePrompt).toContain(
+      "reuses Section 4 (Base Rollout Observation) from the shared run context above.",
+    );
 
     const stepNames = (runDone.steps ?? []).map((s) => s.stepName).sort();
     expect(stepNames).toEqual([
@@ -1375,7 +1519,7 @@ describe("A-2 Scenario 5: Cross-domain parallel execution with independent persi
 
       if (req.taskPrompt === promptA) {
         if (req.kind === "tool-turn") {
-          const stage = classifyRolloutStage(req.systemInstruction);
+          const stage = classifyRolloutStage(req.harnessInstructions ?? "");
           if (stage === "base") {
             return buildGeminiToolTurnResponse({
               text: "Domain A base rollout.",

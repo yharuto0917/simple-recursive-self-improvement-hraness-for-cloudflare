@@ -48,20 +48,18 @@ export class HarnessWorkflow extends AgentWorkflow<
         harness: ctxState.baseHarness,
       });
 
-      // Step 2: Propose INV & DOM in parallel (never call reportProgress/reportComplete/sendEvent/mergeAgentState inside Promise.all)
+      // Step 2: Propose INV then DOM sequentially so propose-inv warms the sharedPrefix implicit cache before propose-dom runs.
       await this.reportProgress({ step: "propose" });
-      const [invProp, domProp] = await Promise.all([
-        executeProposeStep(step, this.agent, this.env, {
-          branch: "inv",
-          ctxState,
-          baseRollout,
-        }),
-        executeProposeStep(step, this.agent, this.env, {
-          branch: "dom",
-          ctxState,
-          baseRollout,
-        }),
-      ]);
+      const invProp = await executeProposeStep(step, this.agent, this.env, {
+        branch: "inv",
+        ctxState,
+        baseRollout,
+      });
+      const domProp = await executeProposeStep(step, this.agent, this.env, {
+        branch: "dom",
+        ctxState,
+        baseRollout,
+      });
 
       // Step 3: Probe rollouts for changed proposals only; reuse baseRollout for unchanged branches.
       let invRollout: RolloutResult = baseRollout;
