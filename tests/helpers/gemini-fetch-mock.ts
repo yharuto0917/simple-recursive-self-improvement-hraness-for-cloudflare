@@ -3,6 +3,7 @@ import { IMPROVER_TOOL_NAMES, type ImproverToolName } from "../../src/improver";
 import {
   combineRunTokenUsage,
   type RunTokenUsage,
+  SHARED_PREFIX_ACK_TEXT,
   summarizeTokenUsages,
   type TokenUsage,
 } from "../../src/llm";
@@ -219,15 +220,20 @@ function extractToolCallingMode(rawBody: Readonly<Record<string, unknown>>): str
   return fnConfig.mode;
 }
 
-function isThreeTurnJsonContents(contents: readonly unknown[]): boolean {
-  if (contents.length !== 3) {
+function hasSharedPrefixJsonTail(contents: readonly unknown[]): boolean {
+  if (contents.length < 3 || (contents.length - 3) % 2 !== 0) {
     return false;
   }
-  const [c0, c1, c2] = contents;
-  if (!isRecord(c0) || !isRecord(c1) || !isRecord(c2)) {
+  const sharedTurn = contents[contents.length - 3];
+  const ackTurn = contents[contents.length - 2];
+  const roleTurn = contents[contents.length - 1];
+  if (!isRecord(sharedTurn) || !isRecord(ackTurn) || !isRecord(roleTurn)) {
     return false;
   }
-  return c0.role === "user" && c1.role === "model" && c2.role === "user";
+  if (sharedTurn.role !== "user" || ackTurn.role !== "model" || roleTurn.role !== "user") {
+    return false;
+  }
+  return extractTextFromPartsContainer(ackTurn) === SHARED_PREFIX_ACK_TEXT;
 }
 
 function findImproverContextTurnIndex(contents: readonly unknown[]): number {
@@ -675,9 +681,11 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
       let inputPrefixContents: readonly unknown[] = [];
 
       if (kind === "json") {
-        if (isThreeTurnJsonContents(contents)) {
-          sharedPrefix = extractTextFromPartsContainer(contents[0]);
-          rolePrompt = extractTextFromPartsContainer(contents[2]);
+        if (hasSharedPrefixJsonTail(contents)) {
+          const tailStart = contents.length - 3;
+          inputPrefixContents = contents.slice(0, tailStart);
+          sharedPrefix = extractTextFromPartsContainer(contents[tailStart]);
+          rolePrompt = extractTextFromPartsContainer(contents[tailStart + 2]);
           prompt = `${sharedPrefix}\n\n${rolePrompt}`;
           improverRole = detectImproverRole(rolePrompt);
           expectedImproverToolName = resolveExpectedImproverToolName(improverRole);

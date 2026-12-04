@@ -11,6 +11,7 @@ import type {
 } from "../src/agent";
 import {
   EXECUTOR_FUNCTION_DECLARATIONS,
+  IMPROVER_INPUT_FILES_ACK_TEXT,
   SOLVER_CONTEXT_ACK_TEXT,
   SOLVER_SHARED_DOC_ACK_TEXT,
   STATIC_SOLVER_SYSTEM_INSTRUCTION,
@@ -2036,5 +2037,262 @@ describe("A-2 Scenario 5: Cross-domain parallel execution with independent persi
 
     expect(runsA.body.runs.map((r: RunSummary) => r.runId)).toEqual([postA.body.runId]);
     expect(runsB.body.runs.map((r: RunSummary) => r.runId)).toEqual([postB.body.runId]);
+  });
+});
+
+describe("A-2 Scenario 6: Heterogeneous mode (solverModel !== improverModel) input file visibility & cross-task shared-doc caching", () => {
+  it("delivers inlined input file contents (including >64 KiB on-demand DO re-fetch and Cross-Task shared doc turns) to ALL 4 Improver steps in heterogeneous mode (solverModel !== improverModel)", async () => {
+    const domain = uniqueDomain("e2e-hetero-inputs");
+    const v1Harness = createInitialHarness();
+    const invPatch = buildInvPatch(v1Harness);
+    const appliedInv = applyPatchAndValidate(v1Harness, invPatch);
+    if (!appliedInv.ok) {
+      throw new Error(`Invalid INV patch: ${JSON.stringify(appliedInv.issues)}`);
+    }
+    const invDiff = diffHarnesses(v1Harness, appliedInv.harness);
+
+    const sharedPolicyContent = `HETERO_SHARED_POLICY_${"Q".repeat(70 * 1024 - 21)}`; // 70 KiB (>64 KiB, >=8K, <=128K)
+    const oversizedLogContent = `HETERO_OVERSIZED_LOG_${"Z".repeat(129_000 - 21)}`; // 129,000 chars (>128K -> omitted)
+    const task1Prompt = "Hetero Task 1: Audit shared policy + ledger_q1.json + oversized log";
+    const task2Prompt = "Hetero Task 2: Reuse shared policy on ledger_q2.json";
+    const usageMeta: GeminiUsageMetadata = {
+      promptTokenCount: 2_000,
+      cachedContentTokenCount: 1_200,
+      candidatesTokenCount: 60,
+      thoughtsTokenCount: 20,
+    };
+
+    const patchRes = await patchJson<DomainConfigResponse>(`/domains/${domain}/config`, {
+      solverModel: "gemini-4-hydrogen",
+      improverModel: "gemini-4-neon",
+      maxToolTurns: 8,
+    });
+    expect(patchRes.res.status).toBe(200);
+
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    using geminiMock = installGeminiFetchMock((req) => {
+      if (req.kind === "tool-turn") {
+        if (req.taskPrompt === task1Prompt) {
+          const stage = classifyRolloutStage(req.harnessInstructions ?? "");
+          if (stage === "base") {
+            return buildGeminiToolTurnResponse({
+              text: "Base rollout wrote rough draft.",
+              functionCalls: [
+                {
+                  id: `ht-base-w-${req.index}`,
+                  name: "write_artifact",
+                  args: { name: "draft.txt", content: "count=wrong" },
+                },
+                {
+                  id: `ht-base-s-${req.index}`,
+                  name: "submit_deliverable",
+                  args: { summary: "Rough draft submitted." },
+                },
+              ],
+              usageMetadata: usageMeta,
+            });
+          }
+          return buildGeminiToolTurnResponse({
+            text: `Completed ${stage} rollout with verified output.json.`,
+            functionCalls: [
+              {
+                id: `ht-${stage}-w-${req.index}`,
+                name: "write_artifact",
+                args: { name: "output.json", content: '{"status":"ok","count":42}' },
+              },
+              {
+                id: `ht-${stage}-s-${req.index}`,
+                name: "submit_deliverable",
+                args: { summary: `Verified ${stage} output.` },
+              },
+            ],
+            usageMetadata: usageMeta,
+          });
+        }
+
+        return buildGeminiToolTurnResponse({
+          text: "Task 2 completed cleanly on v2.",
+          functionCalls: [
+            {
+              id: `ht-t2-w-${req.index}`,
+              name: "write_artifact",
+              args: { name: "output.json", content: '{"status":"ok","count":99}' },
+            },
+            {
+              id: `ht-t2-s-${req.index}`,
+              name: "submit_deliverable",
+              args: { summary: "Task 2 verified." },
+            },
+          ],
+          usageMetadata: usageMeta,
+        });
+      }
+
+      if (req.taskPrompt === task1Prompt) {
+        switch (req.improverRole) {
+          case "inv":
+            return buildGeminiImproverResponse(
+              req,
+              { hypothesis: "Enforce output.json contract.", patch: invPatch },
+              usageMeta,
+            );
+          case "dom":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                hypothesis: "No skill needed.",
+                patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
+              },
+              usageMeta,
+            );
+          case "compose":
+            return buildGeminiImproverResponse(
+              req,
+              { decision: "ADOPT_INV", reasoning: "INV fixed output.json.", patch: null },
+              usageMeta,
+            );
+          case "reflect":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                adoptCandidate: true,
+                adoptReasoning: "Final rollout produced valid output.json matching ledger_q1.json.",
+                attributions: invDiff.changes.map((c) => ({
+                  changeId: c.changeId,
+                  verdict: "helped",
+                  observation: `Change ${c.changeId} improved output.json.`,
+                })),
+                libraryAction: "NO_ENTRY",
+                libraryEntry: null,
+              },
+              usageMeta,
+            );
+          default:
+            throw new Error(`Unexpected role: ${String(req.improverRole)}`);
+        }
+      }
+
+      return buildGeminiImproverResponse(
+        req,
+        {
+          hypothesis: "v2 handles Task 2 cleanly.",
+          patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
+        },
+        usageMeta,
+      );
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "hetero-task-1",
+      prompt: task1Prompt,
+      files: {
+        "shared-policy.md": sharedPolicyContent,
+        "ledger_q1.json": '{"items":42}',
+        "oversized-log.txt": oversizedLogContent,
+      },
+    });
+    expect(post1.res.status).toBe(202);
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "completed",
+    });
+    expect(run1Done.adopted).toBe(true);
+    expect(run1Done.finalHarnessVersion).toBe(2);
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "hetero-task-2",
+      prompt: task2Prompt,
+      files: {
+        "shared-policy.md": sharedPolicyContent,
+        "ledger_q2.json": '{"items":99}',
+      },
+    });
+    expect(post2.res.status).toBe(202);
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+    expect(run2Done.baseHarnessVersion).toBe(2);
+    expect(run2Done.decision).toBe("keep_base");
+
+    const instances = await introspector.get();
+    expect(instances).toHaveLength(2);
+    for (const instance of instances) {
+      await instance.waitForStatus("complete");
+    }
+
+    const task1ImproverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === task1Prompt && r.kind === "json",
+    );
+    expect(task1ImproverReqs.map((r) => r.improverRole)).toEqual([
+      "inv",
+      "dom",
+      "compose",
+      "reflect",
+    ]);
+
+    const firstPrefixJson = JSON.stringify(task1ImproverReqs[0]?.inputPrefixContents);
+    const firstSharedDocTurnsJson = JSON.stringify(
+      task1ImproverReqs[0]?.inputPrefixContents.slice(0, 2),
+    );
+
+    const extractTurnText = (turn: unknown): string => {
+      if (typeof turn !== "object" || turn === null || !("parts" in turn)) {
+        return "";
+      }
+      const parts = (turn as { readonly parts?: ReadonlyArray<{ readonly text?: unknown }> }).parts;
+      if (!Array.isArray(parts)) {
+        return "";
+      }
+      return parts.map((p) => (typeof p.text === "string" ? p.text : "")).join("");
+    };
+
+    for (const req of task1ImproverReqs) {
+      expect(req.model).toBe("gemini-4-neon");
+      expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual([]);
+      // 4 inputPrefixContents ([shared-policy.md, docAck, ledger_q1.json, filesAck]) + 3 tail ([sharedPrefix, SHARED_PREFIX_ACK_TEXT, rolePrompt])
+      expect(req.inputPrefixContents).toHaveLength(4);
+      expect(req.contents).toHaveLength(7);
+      expect(JSON.stringify(req.inputPrefixContents)).toBe(firstPrefixJson);
+      expect(req.inputPrefixContents[1]).toEqual({
+        role: "model",
+        parts: [{ text: SOLVER_SHARED_DOC_ACK_TEXT }],
+      });
+      expect(req.inputPrefixContents[3]).toEqual({
+        role: "model",
+        parts: [{ text: IMPROVER_INPUT_FILES_ACK_TEXT }],
+      });
+      expect(extractTurnText(req.inputPrefixContents[0])).toContain(sharedPolicyContent);
+      expect(extractTurnText(req.inputPrefixContents[2])).toContain('{"items":42}');
+      expect(extractTurnText(req.inputPrefixContents[0])).not.toContain(oversizedLogContent);
+      expect(extractTurnText(req.inputPrefixContents[2])).not.toContain(oversizedLogContent);
+      expect(req.sharedPrefix).toContain(
+        `- shared-policy.md (${sharedPolicyContent.length} chars) (inlined above)`,
+      );
+      expect(req.sharedPrefix).toContain("- ledger_q1.json (12 chars) (inlined above)");
+      expect(req.sharedPrefix).toContain(
+        `- oversized-log.txt (${oversizedLogContent.length} chars) (omitted from Improver context: exceeds inline limit)`,
+      );
+      expect(req.contents[5]).toEqual({
+        role: "model",
+        parts: [{ text: SHARED_PREFIX_ACK_TEXT }],
+      });
+    }
+
+    // Cross-Task cache sharing in heterogeneous Improver pool:
+    // Task 2 Improver calls share byte-identical leading turns [0..1] (70 KiB shared-policy.md + docAck) with Task 1
+    const task2ImproverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === task2Prompt && r.kind === "json",
+    );
+    expect(task2ImproverReqs.map((r) => r.improverRole)).toEqual(["inv", "dom"]);
+    for (const req of task2ImproverReqs) {
+      expect(req.model).toBe("gemini-4-neon");
+      expect(req.inputPrefixContents).toHaveLength(4);
+      expect(JSON.stringify(req.inputPrefixContents.slice(0, 2))).toBe(firstSharedDocTurnsJson);
+      expect(extractTurnText(req.inputPrefixContents[2])).toContain('{"items":99}');
+      expect(req.sharedPrefix).toContain(
+        `- shared-policy.md (${sharedPolicyContent.length} chars) (inlined above)`,
+      );
+      expect(req.sharedPrefix).toContain("- ledger_q2.json (12 chars) (inlined above)");
+    }
   });
 });

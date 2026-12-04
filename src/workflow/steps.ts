@@ -1,10 +1,13 @@
 import { NonRetryableError } from "cloudflare:workflows";
-import type { FunctionDeclaration } from "@google/genai";
+import type { Content, FunctionDeclaration } from "@google/genai";
 import type { AgentWorkflowStep } from "agents/workflows";
 import type { DomainHarnessAgent } from "../agent";
 import {
+  buildImproverInputFilesPrefixContents,
   buildSharedInputPrefixContents,
+  computeInputFileInlineStatuses,
   EXECUTOR_FUNCTION_DECLARATIONS,
+  type InputInlineStatus,
   type RolloutResult,
   runRollout,
 } from "../executor";
@@ -103,18 +106,44 @@ async function resolveRunInputFiles(
     : ctxState.input.files;
 }
 
-async function resolveUnifiedImproverPoolConfig(
+interface ResolvedImproverInputs {
+  readonly unifiedPool?: UnifiedImproverPoolConfig;
+  readonly inputPrefixContents?: readonly Content[];
+  readonly inputInlineStatus?: Readonly<Record<string, InputInlineStatus>>;
+}
+
+async function resolveImproverInputs(
   agent: HarnessAgentStub,
   ctxState: WorkflowRunContextState,
-): Promise<UnifiedImproverPoolConfig | undefined> {
-  if (!isUnifiedCachePoolEnabled(ctxState)) {
-    return undefined;
+): Promise<ResolvedImproverInputs> {
+  if (isUnifiedCachePoolEnabled(ctxState)) {
+    const inputs = await resolveRunInputFiles(agent, ctxState);
+    return {
+      unifiedPool: {
+        systemInstruction: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
+        tools: UNIFIED_FUNCTION_DECLARATIONS,
+        inputPrefixContents: buildSharedInputPrefixContents(ctxState.input.prompt, inputs),
+      },
+    };
   }
+
+  if (Object.keys(ctxState.inputFileLengths).length === 0) {
+    return {};
+  }
+
+  const inputInlineStatus = computeInputFileInlineStatuses(ctxState.inputFileLengths);
+  const hasAnyInlinedFile = Object.values(inputInlineStatus).some((status) => status === "inlined");
+  if (!hasAnyInlinedFile) {
+    // Avoid an unnecessary DO RPC when every input file exceeds the inline threshold,
+    // while still annotating Section 3 so the Improver knows those files were omitted.
+    return { inputInlineStatus };
+  }
+
   const inputs = await resolveRunInputFiles(agent, ctxState);
+  const inputPrefixContents = buildImproverInputFilesPrefixContents(inputs);
   return {
-    systemInstruction: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
-    tools: UNIFIED_FUNCTION_DECLARATIONS,
-    inputPrefixContents: buildSharedInputPrefixContents(ctxState.input.prompt, inputs),
+    ...(inputPrefixContents.length > 0 ? { inputPrefixContents } : {}),
+    inputInlineStatus,
   };
 }
 
@@ -201,15 +230,24 @@ export function executeProposeStep(
 
   return runLlmStep(step, workflowStepName, async () => {
     const llm = createStepLlmClient(env);
-    const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
-    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
+    const improverInputs = await resolveImproverInputs(agent, opts.ctxState);
+    const sharedPrefix = buildRunSharedPrefix(
+      opts.ctxState,
+      opts.baseRollout,
+      improverInputs.inputInlineStatus,
+    );
     const result = await proposeHarness({
       llm,
       model: opts.ctxState.config.improverModel,
       role,
       baseHarness: opts.ctxState.baseHarness,
       sharedPrefix,
-      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
+      ...(improverInputs.inputPrefixContents !== undefined
+        ? { inputPrefixContents: improverInputs.inputPrefixContents }
+        : {}),
+      ...(improverInputs.unifiedPool !== undefined
+        ? { unifiedPool: improverInputs.unifiedPool }
+        : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, runStepName, result);
@@ -233,8 +271,12 @@ export function executeComposeStep(
 
   return runLlmStep(step, WORKFLOW_STEP_NAMES.COMPOSE, async () => {
     const llm = createStepLlmClient(env);
-    const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
-    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
+    const improverInputs = await resolveImproverInputs(agent, opts.ctxState);
+    const sharedPrefix = buildRunSharedPrefix(
+      opts.ctxState,
+      opts.baseRollout,
+      improverInputs.inputInlineStatus,
+    );
     const result = await composeHarness({
       llm,
       model: opts.ctxState.config.improverModel,
@@ -245,7 +287,12 @@ export function executeComposeStep(
       invRollout: opts.invRollout,
       domResult: opts.domResult,
       domRollout: opts.domRollout,
-      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
+      ...(improverInputs.inputPrefixContents !== undefined
+        ? { inputPrefixContents: improverInputs.inputPrefixContents }
+        : {}),
+      ...(improverInputs.unifiedPool !== undefined
+        ? { unifiedPool: improverInputs.unifiedPool }
+        : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, "compose", result);
@@ -261,8 +308,12 @@ export function executeReflectStep(
 ): Promise<ReflectEvaluation> {
   return runLlmStep(step, WORKFLOW_STEP_NAMES.REFLECT, async () => {
     const llm = createStepLlmClient(env);
-    const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
-    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
+    const improverInputs = await resolveImproverInputs(agent, opts.ctxState);
+    const sharedPrefix = buildRunSharedPrefix(
+      opts.ctxState,
+      opts.baseRollout,
+      improverInputs.inputInlineStatus,
+    );
     const result = await reflectOnRollout({
       llm,
       model: opts.ctxState.config.improverModel,
@@ -270,7 +321,12 @@ export function executeReflectStep(
       composeResult: opts.composeResult,
       baseRollout: opts.baseRollout,
       finalRollout: opts.finalRollout,
-      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
+      ...(improverInputs.inputPrefixContents !== undefined
+        ? { inputPrefixContents: improverInputs.inputPrefixContents }
+        : {}),
+      ...(improverInputs.unifiedPool !== undefined
+        ? { unifiedPool: improverInputs.unifiedPool }
+        : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, "reflect", result);

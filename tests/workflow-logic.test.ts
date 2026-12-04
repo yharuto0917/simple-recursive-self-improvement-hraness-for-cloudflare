@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AGENT_CONSTANTS } from "../src/agent/types";
 import { DEFAULT_ROLLOUT_MAX_DURATION_MS, type RolloutResult } from "../src/executor";
 import {
   applyPatchAndValidate,
@@ -14,6 +15,7 @@ import {
   createSkippedComposeResult as improverCreateSkippedComposeResult,
   type LibraryEntry,
   type LibraryEntryInput,
+  MAX_GENERATION_ATTEMPTS,
   type ProposeResult,
   type ReflectEvaluation,
   type ReflectOutput,
@@ -21,6 +23,8 @@ import {
 } from "../src/improver";
 import {
   createEmptyTokenUsageSummary,
+  DEFAULT_GEMINI_CALL_TIMEOUT_MS,
+  DEFAULT_GEMINI_TIMEOUT_MS,
   LlmApiError,
   type LlmClient,
   LlmJsonParseError,
@@ -232,7 +236,7 @@ describe("workflow/types constants", () => {
 
     expect(LLM_STEP_CONFIG).toEqual({
       retries: { limit: 2, delay: "5 seconds", backoff: "exponential" },
-      timeout: "5 minutes",
+      timeout: "10 minutes",
     });
     expect(Object.isFrozen(LLM_STEP_CONFIG)).toBe(true);
     expect(Object.isFrozen(LLM_STEP_CONFIG.retries)).toBe(true);
@@ -246,7 +250,7 @@ describe("workflow/types constants", () => {
 
     expect(ROLLOUT_STEP_CONFIG).toEqual({
       retries: { limit: 0, delay: "5 seconds", backoff: "constant" },
-      timeout: "15 minutes",
+      timeout: "18 minutes",
     });
     expect(Object.isFrozen(ROLLOUT_STEP_CONFIG)).toBe(true);
     expect(Object.isFrozen(ROLLOUT_STEP_CONFIG.retries)).toBe(true);
@@ -259,19 +263,46 @@ describe("workflow/types constants", () => {
     expect(Object.isFrozen(WORKFLOW_STATE_LIMITS)).toBe(true);
   });
 
-  it("ensures ROLLOUT_STEP_CONFIG timeout (15m) exceeds ROLLOUT_SOFT_MAX_DURATION_MS (12m) with ample buffer and disables rollout retries", () => {
+  it("ensures ROLLOUT_STEP_CONFIG timeout (18m) exceeds ROLLOUT_SOFT_MAX_DURATION_MS (12m) + single-call ceiling (4m) + DO RPC margin and disables rollout retries", () => {
     const match = /^(\d+)\s+minutes$/.exec(ROLLOUT_STEP_CONFIG.timeout);
     expect(match).not.toBeNull();
     const rolloutStepTimeoutMs = Number(match?.[1] ?? 0) * 60 * 1_000;
 
-    expect(rolloutStepTimeoutMs).toBe(15 * 60 * 1_000);
+    expect(rolloutStepTimeoutMs).toBe(18 * 60 * 1_000);
     expect(ROLLOUT_SOFT_MAX_DURATION_MS).toBe(12 * 60 * 1_000);
     expect(ROLLOUT_SOFT_MAX_DURATION_MS).toBe(DEFAULT_ROLLOUT_MAX_DURATION_MS);
-    expect(rolloutStepTimeoutMs).toBeGreaterThan(ROLLOUT_SOFT_MAX_DURATION_MS);
-    expect(rolloutStepTimeoutMs - ROLLOUT_SOFT_MAX_DURATION_MS).toBeGreaterThanOrEqual(
-      3 * 60 * 1_000,
+    expect(rolloutStepTimeoutMs).toBeGreaterThanOrEqual(
+      ROLLOUT_SOFT_MAX_DURATION_MS + DEFAULT_GEMINI_CALL_TIMEOUT_MS + 2 * 60 * 1_000,
     );
     expect(ROLLOUT_STEP_CONFIG.retries.limit).toBe(0);
+  });
+
+  it("enforces monotonic timeout invariants across per-attempt, per-call wall cap, workflow steps, and sliding run lease", () => {
+    const llmMatch = /^(\d+)\s+minutes$/.exec(LLM_STEP_CONFIG.timeout);
+    const rolloutMatch = /^(\d+)\s+minutes$/.exec(ROLLOUT_STEP_CONFIG.timeout);
+    expect(llmMatch).not.toBeNull();
+    expect(rolloutMatch).not.toBeNull();
+
+    const llmStepTimeoutMs = Number(llmMatch?.[1] ?? 0) * 60 * 1_000;
+    const rolloutStepTimeoutMs = Number(rolloutMatch?.[1] ?? 0) * 60 * 1_000;
+    const leaseTimeoutMs = AGENT_CONSTANTS.DEFAULT_RUN_LEASE_TIMEOUT_SECONDS * 1_000;
+    const watchdogDelayMs = AGENT_CONSTANTS.WATCHDOG_DELAY_SECONDS * 1_000;
+
+    expect(DEFAULT_GEMINI_TIMEOUT_MS).toBe(180_000);
+    expect(DEFAULT_GEMINI_CALL_TIMEOUT_MS).toBe(240_000);
+    expect(DEFAULT_GEMINI_CALL_TIMEOUT_MS).toBeGreaterThanOrEqual(DEFAULT_GEMINI_TIMEOUT_MS);
+
+    // Improver step timeout covers MAX_GENERATION_ATTEMPTS * per-call wall ceiling + DO RPC margin
+    expect(llmStepTimeoutMs).toBe(10 * 60 * 1_000);
+    expect(llmStepTimeoutMs).toBeGreaterThanOrEqual(
+      DEFAULT_GEMINI_CALL_TIMEOUT_MS * MAX_GENERATION_ATTEMPTS + 60_000,
+    );
+
+    // Sliding run lease exceeds the longest workflow step timeout plus watchdog interval
+    expect(AGENT_CONSTANTS.DEFAULT_RUN_LEASE_TIMEOUT_SECONDS).toBe(1200);
+    expect(leaseTimeoutMs).toBeGreaterThan(
+      Math.max(rolloutStepTimeoutMs, llmStepTimeoutMs) + watchdogDelayMs,
+    );
   });
 });
 

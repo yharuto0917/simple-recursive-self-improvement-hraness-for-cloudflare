@@ -461,6 +461,7 @@ export function upsertRunStepAndAggregateTokens(
   stepName: RunStepName,
   payloadJson: string,
   nowIso: string,
+  leaseExpiresAt?: number,
 ): void {
   const runRows = sql<{ readonly run_id: string }>`
     SELECT run_id FROM runs WHERE run_id = ${runId} LIMIT 1
@@ -486,11 +487,25 @@ export function upsertRunStepAndAggregateTokens(
   const aggregatedUsage = aggregateRunTokenUsage(stepRows, runId);
   const tokenUsageJson = JSON.stringify(aggregatedUsage);
 
-  sql`
-    UPDATE runs
-    SET token_usage_json = ${tokenUsageJson}, updated_at = ${nowIso}
-    WHERE run_id = ${runId}
-  `;
+  if (leaseExpiresAt !== undefined) {
+    sql`
+      UPDATE runs
+      SET
+        token_usage_json = ${tokenUsageJson},
+        lease_expires_at = CASE
+          WHEN status = 'running' THEN MAX(COALESCE(lease_expires_at, 0), ${leaseExpiresAt})
+          ELSE lease_expires_at
+        END,
+        updated_at = ${nowIso}
+      WHERE run_id = ${runId}
+    `;
+  } else {
+    sql`
+      UPDATE runs
+      SET token_usage_json = ${tokenUsageJson}, updated_at = ${nowIso}
+      WHERE run_id = ${runId}
+    `;
+  }
 }
 
 export function commitRunResultAtomic(
@@ -758,12 +773,24 @@ export function updateRunningStepProgress(
   runId: string,
   step: RunPhaseStep,
   nowIso: string,
+  leaseExpiresAt?: number,
 ): void {
-  sql`
-    UPDATE runs
-    SET current_step = ${step}, updated_at = ${nowIso}
-    WHERE run_id = ${runId} AND status = 'running'
-  `;
+  if (leaseExpiresAt !== undefined) {
+    sql`
+      UPDATE runs
+      SET
+        current_step = ${step},
+        lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ${leaseExpiresAt}),
+        updated_at = ${nowIso}
+      WHERE run_id = ${runId} AND status = 'running'
+    `;
+  } else {
+    sql`
+      UPDATE runs
+      SET current_step = ${step}, updated_at = ${nowIso}
+      WHERE run_id = ${runId} AND status = 'running'
+    `;
+  }
 }
 
 export function failRunningRun(

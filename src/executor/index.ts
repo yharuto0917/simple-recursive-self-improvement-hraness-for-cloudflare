@@ -39,10 +39,15 @@ import {
 export { compactShortTermMemoryIfNeeded, compactShortTermMemoryWithLlm } from "./compaction";
 export {
   buildHarnessInstructionsContent,
+  buildImproverInputFilesPrefixContents,
   buildInitialUserContent,
   buildSharedInputPrefixContents,
+  computeInputFileInlineStatuses,
   EXECUTOR_FUNCTION_DECLARATIONS,
   escapeInstructionBoundaryTags,
+  IMPROVER_INPUT_FILES_ACK_CONTENT,
+  IMPROVER_INPUT_FILES_ACK_TEXT,
+  type InputInlineStatus,
   SOLVER_CONTEXT_ACK_CONTENT,
   SOLVER_CONTEXT_ACK_TEXT,
   SOLVER_SHARED_DOC_ACK_CONTENT,
@@ -168,11 +173,9 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
       compactionCount = compacted.compactionCount;
     }
 
-    if (compacted.llmUsage !== undefined) {
-      const elapsedAfterCompaction = hasExceededDurationBudget();
-      if (elapsedAfterCompaction !== null) {
-        return finishWithDurationBudgetExceeded(elapsedAfterCompaction);
-      }
+    const elapsedAfterCompaction = hasExceededDurationBudget();
+    if (elapsedAfterCompaction !== null) {
+      return finishWithDurationBudgetExceeded(elapsedAfterCompaction);
     }
 
     const request: LlmToolTurnRequest = {

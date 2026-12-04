@@ -46,6 +46,7 @@ export interface LlmToolTurnResponse {
 export interface LlmJsonRequest {
   readonly model: string;
   readonly systemInstruction: string;
+  readonly prefixContents?: readonly Content[];
   readonly sharedPrefix?: string;
   readonly prompt: string;
   readonly responseSchema: Schema;
@@ -77,6 +78,7 @@ export interface LlmJsonParseErrorOptions {
 
 export interface CreateGeminiLlmClientOptions {
   readonly timeoutMs?: number;
+  readonly callTimeoutMs?: number;
   readonly retryOptions?: HttpRetryOptions;
   readonly fetch?: HttpOptions["fetch"];
 }
@@ -84,7 +86,8 @@ export interface CreateGeminiLlmClientOptions {
 export const SHARED_PREFIX_ACK_TEXT =
   "Understood. I have reviewed the shared run context and am ready for the role-specific instructions.";
 
-export const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
+export const DEFAULT_GEMINI_TIMEOUT_MS = 180_000;
+export const DEFAULT_GEMINI_CALL_TIMEOUT_MS = 240_000;
 
 export const DEFAULT_GEMINI_RETRY_STATUS_CODES: readonly number[] = Object.freeze([
   408, 429, 500, 502, 503, 504,
