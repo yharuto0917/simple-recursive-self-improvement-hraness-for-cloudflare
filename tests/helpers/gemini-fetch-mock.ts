@@ -1,19 +1,26 @@
 import { vi } from "vitest";
+import { IMPROVER_TOOL_NAMES, type ImproverToolName } from "../../src/improver";
 import {
   combineRunTokenUsage,
   type RunTokenUsage,
   summarizeTokenUsages,
   type TokenUsage,
 } from "../../src/llm";
+import { SHARED_IMPROVER_SYSTEM_INSTRUCTION } from "../../src/prompts";
 
 export const GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com/";
 
 const MODEL_PATH_REGEX = /\/models\/([^/:?]+):generateContent(?:[?#]|$)/;
-const TASK_PROMPT_SOLVER_REGEX = /## Task\n([\s\S]*?)\n\n## Available Input Files/;
+const TASK_PROMPT_SOLVER_LEGACY_REGEX = /^## Task\n([\s\S]*?)\n\n## Available Input Files/;
 const TASK_PROMPT_IMPROVER_REGEX =
   /<untrusted_data kind="task_prompt">\n([\s\S]*?)\n<\/untrusted_data>/;
+const IMPROVER_CONTEXT_OPEN_PREFIX = "<improver_context>\n";
+const IMPROVER_CONTEXT_CLOSE_SUFFIX = "\n</improver_context>";
+const IMPROVER_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(
+  Object.values(IMPROVER_TOOL_NAMES),
+);
 
-export type GeminiRequestKind = "tool-turn" | "json";
+export type GeminiRequestKind = "tool-turn" | "unified-improver" | "json";
 export type ImproverRoleKind = "inv" | "dom" | "compose" | "reflect" | "other";
 
 export interface GeminiUsageMetadata {
@@ -32,6 +39,7 @@ export interface RecordedGeminiRequest {
   readonly model: string;
   readonly kind: GeminiRequestKind;
   readonly improverRole: ImproverRoleKind | null;
+  readonly expectedImproverToolName: ImproverToolName | null;
   readonly systemInstruction: string;
   readonly prompt: string;
   readonly sharedPrefix: string | null;
@@ -39,6 +47,9 @@ export interface RecordedGeminiRequest {
   readonly harnessInstructions: string | null;
   readonly taskPrompt: string | null;
   readonly turnIndex: number;
+  readonly toolNames: readonly string[];
+  readonly toolCallingMode: string | null;
+  readonly inputPrefixContents: readonly unknown[];
   readonly rawBody: Readonly<Record<string, unknown>>;
   readonly contents: readonly unknown[];
 }
@@ -165,6 +176,49 @@ function extractTextFromPartsContainer(container: unknown): string {
   return text;
 }
 
+function hasFunctionCallPart(container: unknown): boolean {
+  if (!isRecord(container) || !Array.isArray(container.parts)) {
+    return false;
+  }
+  return container.parts.some((p) => isRecord(p) && p.functionCall !== undefined);
+}
+
+function hasFunctionResponsePart(container: unknown): boolean {
+  if (!isRecord(container) || !Array.isArray(container.parts)) {
+    return false;
+  }
+  return container.parts.some((p) => isRecord(p) && p.functionResponse !== undefined);
+}
+
+function extractDeclaredToolNames(rawBody: Readonly<Record<string, unknown>>): readonly string[] {
+  if (!Array.isArray(rawBody.tools)) {
+    return [];
+  }
+  const names: string[] = [];
+  for (const toolEntry of rawBody.tools) {
+    if (!isRecord(toolEntry) || !Array.isArray(toolEntry.functionDeclarations)) {
+      continue;
+    }
+    for (const decl of toolEntry.functionDeclarations) {
+      if (isRecord(decl) && typeof decl.name === "string") {
+        names.push(decl.name);
+      }
+    }
+  }
+  return names;
+}
+
+function extractToolCallingMode(rawBody: Readonly<Record<string, unknown>>): string | null {
+  if (!isRecord(rawBody.toolConfig)) {
+    return null;
+  }
+  const fnConfig = rawBody.toolConfig.functionCallingConfig;
+  if (!isRecord(fnConfig) || typeof fnConfig.mode !== "string") {
+    return null;
+  }
+  return fnConfig.mode;
+}
+
 function isThreeTurnJsonContents(contents: readonly unknown[]): boolean {
   if (contents.length !== 3) {
     return false;
@@ -176,22 +230,56 @@ function isThreeTurnJsonContents(contents: readonly unknown[]): boolean {
   return c0.role === "user" && c1.role === "model" && c2.role === "user";
 }
 
-function hasThreeTurnSolverPrefix(contents: readonly unknown[]): boolean {
+function findImproverContextTurnIndex(contents: readonly unknown[]): number {
   if (contents.length < 3) {
-    return false;
+    return -1;
   }
-  const [c0, c1, c2] = contents;
-  if (!isRecord(c0) || !isRecord(c1) || !isRecord(c2)) {
-    return false;
+  const candidateIdx = contents.length - 3;
+  const ctxTurn = contents[candidateIdx];
+  const ackTurn = contents[candidateIdx + 1];
+  const deltaTurn = contents[candidateIdx + 2];
+  if (!isRecord(ctxTurn) || !isRecord(ackTurn) || !isRecord(deltaTurn)) {
+    return -1;
   }
-  if (c0.role !== "user" || c1.role !== "model" || c2.role !== "user") {
-    return false;
+  if (ctxTurn.role !== "user" || ackTurn.role !== "model" || deltaTurn.role !== "user") {
+    return -1;
   }
-  const c1Parts = Array.isArray(c1.parts) ? c1.parts : [];
-  const c2Parts = Array.isArray(c2.parts) ? c2.parts : [];
-  const c1HasCall = c1Parts.some((p) => isRecord(p) && p.functionCall !== undefined);
-  const c2HasResp = c2Parts.some((p) => isRecord(p) && p.functionResponse !== undefined);
-  return !c1HasCall && !c2HasResp;
+  if (
+    hasFunctionResponsePart(ctxTurn) ||
+    hasFunctionCallPart(ackTurn) ||
+    hasFunctionResponsePart(deltaTurn)
+  ) {
+    return -1;
+  }
+  const ctxText = extractTextFromPartsContainer(ctxTurn);
+  if (
+    ctxText.startsWith(IMPROVER_CONTEXT_OPEN_PREFIX) &&
+    ctxText.endsWith(IMPROVER_CONTEXT_CLOSE_SUFFIX)
+  ) {
+    return candidateIdx;
+  }
+  return -1;
+}
+
+function findHarnessInstructionsTurnIndex(contents: readonly unknown[]): number {
+  for (let i = 2; i < contents.length; i += 2) {
+    const prevModel = contents[i - 1];
+    const currUser = contents[i];
+    if (!isRecord(prevModel) || !isRecord(currUser)) {
+      return -1;
+    }
+    if (prevModel.role !== "model" || currUser.role !== "user") {
+      return -1;
+    }
+    if (hasFunctionCallPart(prevModel) || hasFunctionResponsePart(currUser)) {
+      return -1;
+    }
+    const text = extractTextFromPartsContainer(currUser);
+    if (text.startsWith("<harness_instructions>\n")) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function extractModelFromGeminiUrl(url: string): string {
@@ -219,9 +307,60 @@ function detectImproverRole(prompt: string): ImproverRoleKind {
   return "other";
 }
 
+function resolveExpectedImproverToolName(role: ImproverRoleKind): ImproverToolName | null {
+  switch (role) {
+    case "inv":
+    case "dom":
+      return IMPROVER_TOOL_NAMES.PROPOSE;
+    case "compose":
+      return IMPROVER_TOOL_NAMES.COMPOSE;
+    case "reflect":
+      return IMPROVER_TOOL_NAMES.REFLECT;
+    case "other":
+      return null;
+  }
+}
+
+function extractSharedPrefixFromImproverContext(contextText: string): string {
+  const inner =
+    contextText.startsWith(IMPROVER_CONTEXT_OPEN_PREFIX) &&
+    contextText.endsWith(IMPROVER_CONTEXT_CLOSE_SUFFIX)
+      ? contextText.slice(
+          IMPROVER_CONTEXT_OPEN_PREFIX.length,
+          contextText.length - IMPROVER_CONTEXT_CLOSE_SUFFIX.length,
+        )
+      : contextText;
+  const sysPrefix = `${SHARED_IMPROVER_SYSTEM_INSTRUCTION}\n\n`;
+  if (inner.startsWith(sysPrefix)) {
+    return inner.slice(sysPrefix.length);
+  }
+  return inner;
+}
+
+function extractTaskPromptFromSolverPrompt(prompt: string): string | null {
+  const legacyMatch = TASK_PROMPT_SOLVER_LEGACY_REGEX.exec(prompt);
+  if (legacyMatch?.[1] !== undefined) {
+    return legacyMatch[1];
+  }
+  const lastUntrustedClose = prompt.lastIndexOf("</untrusted_data>");
+  const searchFrom = Math.max(lastUntrustedClose, 0);
+  const availableIdx = prompt.indexOf("## Available Input Files\n", searchFrom);
+  if (availableIdx === -1) {
+    return null;
+  }
+  const taskMarker = "\n\n## Task\n";
+  const taskIdx = prompt.indexOf(taskMarker, availableIdx);
+  if (taskIdx === -1) {
+    return null;
+  }
+  return prompt.slice(taskIdx + taskMarker.length);
+}
+
 function extractTaskPrompt(kind: GeminiRequestKind, prompt: string): string | null {
-  const regex = kind === "tool-turn" ? TASK_PROMPT_SOLVER_REGEX : TASK_PROMPT_IMPROVER_REGEX;
-  const match = regex.exec(prompt);
+  if (kind === "tool-turn") {
+    return extractTaskPromptFromSolverPrompt(prompt);
+  }
+  const match = TASK_PROMPT_IMPROVER_REGEX.exec(prompt);
   return match?.[1] ?? null;
 }
 
@@ -433,6 +572,31 @@ export function buildGeminiJsonResponse(
   );
 }
 
+export function buildGeminiImproverResponse(
+  req: RecordedGeminiRequest,
+  payload: Readonly<Record<string, unknown>>,
+  usageMetadata: GeminiUsageMetadata,
+): Response {
+  if (req.kind === "unified-improver") {
+    if (req.expectedImproverToolName === null) {
+      throw new Error(
+        `Cannot build unified-improver response without expectedImproverToolName (role=${String(req.improverRole)}).`,
+      );
+    }
+    return buildGeminiToolTurnResponse({
+      functionCalls: [
+        {
+          id: `fc-${req.expectedImproverToolName}-${req.index}`,
+          name: req.expectedImproverToolName,
+          args: payload,
+        },
+      ],
+      usageMetadata,
+    });
+  }
+  return buildGeminiJsonResponse(payload, usageMetadata);
+}
+
 export function buildGeminiErrorResponse(
   status: number,
   message: string,
@@ -485,16 +649,30 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
       const generationConfig = isRecord(rawBody.generationConfig)
         ? rawBody.generationConfig
         : undefined;
+      const toolNames = extractDeclaredToolNames(rawBody);
+      const toolCallingMode = extractToolCallingMode(rawBody);
+      const hasImproverTools = toolNames.some((name) => IMPROVER_TOOL_NAME_SET.has(name));
+      const improverContextIndex =
+        generationConfig?.responseMimeType !== "application/json" && hasImproverTools
+          ? findImproverContextTurnIndex(contents)
+          : -1;
+
       const kind: GeminiRequestKind =
-        generationConfig?.responseMimeType === "application/json" ? "json" : "tool-turn";
+        generationConfig?.responseMimeType === "application/json"
+          ? "json"
+          : improverContextIndex !== -1
+            ? "unified-improver"
+            : "tool-turn";
 
       let prompt: string;
       let sharedPrefix: string | null = null;
       let rolePrompt: string | null = null;
       let harnessInstructions: string | null = null;
       let improverRole: ImproverRoleKind | null = null;
+      let expectedImproverToolName: ImproverToolName | null = null;
       let taskPrompt: string | null = null;
       let turnIndex = 0;
+      let inputPrefixContents: readonly unknown[] = [];
 
       if (kind === "json") {
         if (isThreeTurnJsonContents(contents)) {
@@ -502,22 +680,36 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
           rolePrompt = extractTextFromPartsContainer(contents[2]);
           prompt = `${sharedPrefix}\n\n${rolePrompt}`;
           improverRole = detectImproverRole(rolePrompt);
+          expectedImproverToolName = resolveExpectedImproverToolName(improverRole);
           taskPrompt = extractTaskPrompt(kind, sharedPrefix);
         } else {
           prompt = extractTextFromPartsContainer(contents[0]);
           rolePrompt = prompt;
           improverRole = detectImproverRole(prompt);
+          expectedImproverToolName = resolveExpectedImproverToolName(improverRole);
           taskPrompt = extractTaskPrompt(kind, prompt);
         }
+      } else if (kind === "unified-improver") {
+        inputPrefixContents = contents.slice(0, improverContextIndex);
+        const contextText = extractTextFromPartsContainer(contents[improverContextIndex]);
+        sharedPrefix = extractSharedPrefixFromImproverContext(contextText);
+        rolePrompt = extractTextFromPartsContainer(contents[improverContextIndex + 2]);
+        prompt = `${sharedPrefix}\n\n${rolePrompt}`;
+        improverRole = detectImproverRole(rolePrompt);
+        expectedImproverToolName = resolveExpectedImproverToolName(improverRole);
+        taskPrompt = extractTaskPrompt(kind, sharedPrefix);
       } else {
-        prompt = extractTextFromPartsContainer(contents[0]);
-        taskPrompt = extractTaskPrompt(kind, prompt);
-        if (hasThreeTurnSolverPrefix(contents)) {
-          harnessInstructions = extractTextFromPartsContainer(contents[2]);
-          turnIndex = Math.floor(Math.max(0, contents.length - 3) / 2);
+        const harnessIndex = findHarnessInstructionsTurnIndex(contents);
+        if (harnessIndex !== -1) {
+          inputPrefixContents = contents.slice(0, harnessIndex);
+          prompt = extractTextFromPartsContainer(contents[harnessIndex - 2]);
+          harnessInstructions = extractTextFromPartsContainer(contents[harnessIndex]);
+          turnIndex = Math.floor(Math.max(0, contents.length - (harnessIndex + 1)) / 2);
         } else {
+          prompt = extractTextFromPartsContainer(contents[0]);
           turnIndex = Math.floor(Math.max(0, contents.length - 1) / 2);
         }
+        taskPrompt = extractTaskPrompt(kind, prompt);
       }
 
       const req: RecordedGeminiRequest = {
@@ -528,6 +720,7 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
         model,
         kind,
         improverRole,
+        expectedImproverToolName,
         systemInstruction,
         prompt,
         sharedPrefix,
@@ -535,6 +728,9 @@ export function installGeminiFetchMock(handler: GeminiMockHandler): GeminiFetchM
         harnessInstructions,
         taskPrompt,
         turnIndex,
+        toolNames,
+        toolCallingMode,
+        inputPrefixContents,
         rawBody,
         contents,
       };
@@ -604,7 +800,8 @@ export function installKeepBaseGeminiMock(options?: KeepBaseMockOptions): KeepBa
     }
 
     if (req.improverRole === "inv" || req.improverRole === "dom") {
-      return buildGeminiJsonResponse(
+      return buildGeminiImproverResponse(
+        req,
         {
           hypothesis: "Base harness already satisfies observed task behavior.",
           patch: {
@@ -619,7 +816,8 @@ export function installKeepBaseGeminiMock(options?: KeepBaseMockOptions): KeepBa
     }
 
     if (req.improverRole === "compose") {
-      return buildGeminiJsonResponse(
+      return buildGeminiImproverResponse(
+        req,
         {
           decision: "KEEP_BASE",
           reasoning: "No improvements over base harness.",
@@ -629,7 +827,8 @@ export function installKeepBaseGeminiMock(options?: KeepBaseMockOptions): KeepBa
       );
     }
 
-    return buildGeminiJsonResponse(
+    return buildGeminiImproverResponse(
+      req,
       {
         adoptCandidate: false,
         adoptReasoning: "Keep base harness.",

@@ -9,7 +9,12 @@ import type {
   RunDetailResponse,
   RunSummary,
 } from "../src/agent";
-import { SOLVER_CONTEXT_ACK_TEXT, STATIC_SOLVER_SYSTEM_INSTRUCTION } from "../src/executor";
+import {
+  EXECUTOR_FUNCTION_DECLARATIONS,
+  SOLVER_CONTEXT_ACK_TEXT,
+  SOLVER_SHARED_DOC_ACK_TEXT,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
+} from "../src/executor";
 import {
   applyPatchAndValidate,
   createInitialHarness,
@@ -18,7 +23,7 @@ import {
   type HarnessPatch,
   type HarnessTree,
 } from "../src/harness";
-import type { ComposeResult, LibraryEntryInput } from "../src/improver";
+import { type ComposeResult, IMPROVER_TOOL_NAMES, type LibraryEntryInput } from "../src/improver";
 import {
   combineRunTokenUsage,
   mergeTokenUsageSummaries,
@@ -26,10 +31,16 @@ import {
   summarizeTokenUsages,
   type TokenUsageSummary,
 } from "../src/llm";
-import { buildProposeRolePrompt, SHARED_IMPROVER_SYSTEM_INSTRUCTION } from "../src/prompts";
+import {
+  buildProposeRolePrompt,
+  IMPROVER_SHARED_CONTEXT_ACK_TEXT,
+  SHARED_IMPROVER_SYSTEM_INSTRUCTION,
+  STATIC_UNIFIED_SYSTEM_INSTRUCTION,
+} from "../src/prompts";
+import { isUnifiedCachePoolEnabled, UNIFIED_FUNCTION_DECLARATIONS } from "../src/workflow/steps";
 import {
   buildGeminiErrorResponse,
-  buildGeminiJsonResponse,
+  buildGeminiImproverResponse,
   buildGeminiToolTurnResponse,
   createDeferredGate,
   type GeminiUsageMetadata,
@@ -420,10 +431,11 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
           }
         }
 
-        // Task 1 Improver steps
+        // Task 1 Improver steps (unified pool: solverModel === improverModel)
         switch (req.improverRole) {
           case "inv":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 hypothesis: "Enforcing output.json via beforeFinish prevents unstructured drafts.",
                 patch: invPatch,
@@ -431,7 +443,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
               uInv,
             );
           case "dom":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 hypothesis: "Providing verify-json-output skill guides clean JSON formatting.",
                 patch: domPatch,
@@ -439,7 +452,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
               uDom,
             );
           case "compose":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 decision: "SYNTHESIZE",
                 reasoning: "INV hook and DOM skill provide complementary improvements.",
@@ -448,7 +462,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
               uCompose,
             );
           case "reflect":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 adoptCandidate: true,
                 adoptReasoning:
@@ -464,7 +479,7 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
               uReflect,
             );
           default:
-            throw new Error(`Unexpected Task 1 JSON request role: ${String(req.improverRole)}`);
+            throw new Error(`Unexpected Task 1 Improver request role: ${String(req.improverRole)}`);
         }
       }
 
@@ -490,7 +505,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
         }
 
         // Task 2 INV & DOM return no-op so Task 2 finishes cleanly on v2
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "v2 harness and library lessons already handle Task 2 cleanly.",
             patch: {
@@ -605,10 +621,16 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     const run1Summary = runsList.body.runs.find((r) => r.runId === run1.runId);
     expect(run1Summary?.tokenUsage).toEqual(expectedTask1Total);
 
-    // 7. Verify exact systemInstruction, 3-turn contents[0..1] byte-exact match, and sequential Step 2 order across Task 1 INV / DOM / Compose / Reflect
+    // 7. Verify Unified Cache Pool (solverModel === improverModel):
+    // ALL 8 Solver calls + ALL 4 Improver calls share byte-identical systemInstruction, UNIFIED_FUNCTION_DECLARATIONS (AUTO),
+    // and inputPrefixContents; Improver calls also share byte-identical <improver_context> + ack and run INV before DOM.
+    const expectedUnifiedToolNames = UNIFIED_FUNCTION_DECLARATIONS.map((d) => d.name);
     const task1ImproverReqs = geminiMock.requests.filter(
-      (r) => r.taskPrompt === task1Prompt && r.kind === "json",
+      (r) => r.taskPrompt === task1Prompt && r.kind === "unified-improver",
     );
+    expect(
+      geminiMock.requests.filter((r) => r.taskPrompt === task1Prompt && r.kind === "json"),
+    ).toHaveLength(0);
     const invReqs = task1ImproverReqs.filter((r) => r.improverRole === "inv");
     const domReqs = task1ImproverReqs.filter((r) => r.improverRole === "dom");
     const composeReqs = task1ImproverReqs.filter((r) => r.improverRole === "compose");
@@ -630,45 +652,65 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     // Step 2 sequential cache-warming order: propose-inv executes before propose-dom
     expect((invReq?.index ?? Number.MAX_SAFE_INTEGER) < (domReq?.index ?? -1)).toBe(true);
 
-    const expectedSharedPrefix = invReq?.sharedPrefix ?? "";
-    expect(expectedSharedPrefix.length).toBeGreaterThan(0);
-    const expectedTurn0Json = JSON.stringify(invReq?.contents[0]);
-    const expectedTurn1Json = JSON.stringify(invReq?.contents[1]);
-    const roleDeltaSet = new Set<string>();
-
-    for (const req of [invReq, domReq, composeReq, reflectReq]) {
-      expect(req?.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
-      expect(req?.contents).toHaveLength(3);
-      expect(req?.sharedPrefix).toBe(expectedSharedPrefix);
-      expect(JSON.stringify(req?.contents[0])).toBe(expectedTurn0Json);
-      expect(JSON.stringify(req?.contents[1])).toBe(expectedTurn1Json);
-      expect(req?.contents[1]).toEqual({
-        role: "model",
-        parts: [{ text: SHARED_PREFIX_ACK_TEXT }],
-      });
-      roleDeltaSet.add(JSON.stringify(req?.contents[2]));
-    }
-    expect(roleDeltaSet.size).toBe(4);
-    expect(invReq?.rolePrompt).toBe(buildProposeRolePrompt("INV"));
-    expect(domReq?.rolePrompt).toBe(buildProposeRolePrompt("DOM"));
-    expect(composeReq?.rolePrompt?.startsWith("## Probe Comparison")).toBe(true);
-    expect(
-      reflectReq?.rolePrompt?.startsWith("## Candidate Decision & Final Rollout Observation"),
-    ).toBe(true);
-
-    // 7b. Verify Solver cross-rollout prefix sharing across base / probe-inv / probe-dom / final
     const task1SolverReqs = geminiMock.requests.filter(
       (r) => r.taskPrompt === task1Prompt && r.kind === "tool-turn",
     );
     expect(task1SolverReqs).toHaveLength(8);
+
     const firstSolverToolsJson = JSON.stringify(task1SolverReqs[0]?.rawBody.tools);
+    const firstInputPrefixJson = JSON.stringify(task1SolverReqs[0]?.inputPrefixContents);
+    const expectedSharedPrefix = invReq?.sharedPrefix ?? "";
+    expect(expectedSharedPrefix.length).toBeGreaterThan(0);
+    expect(expectedSharedPrefix.indexOf("## 2. Domain Library")).toBeLessThan(
+      expectedSharedPrefix.indexOf("## 3. Task Prompt & Input File Metadata"),
+    );
+    const expectedImproverContextTurnJson = JSON.stringify(invReq?.contents[2]);
+    const expectedImproverAckTurnJson = JSON.stringify(invReq?.contents[3]);
+    const roleDeltaSet = new Set<string>();
+
+    for (const req of [invReq, domReq, composeReq, reflectReq]) {
+      expect(req?.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(req?.toolNames).toEqual(expectedUnifiedToolNames);
+      expect(JSON.stringify(req?.rawBody.tools)).toBe(firstSolverToolsJson);
+      expect(req?.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req?.inputPrefixContents)).toBe(firstInputPrefixJson);
+      expect(req?.contents).toHaveLength(5);
+      expect(req?.sharedPrefix).toBe(expectedSharedPrefix);
+      expect(JSON.stringify(req?.contents[2])).toBe(expectedImproverContextTurnJson);
+      expect(JSON.stringify(req?.contents[3])).toBe(expectedImproverAckTurnJson);
+      expect(req?.contents[3]).toEqual({
+        role: "model",
+        parts: [{ text: IMPROVER_SHARED_CONTEXT_ACK_TEXT }],
+      });
+      roleDeltaSet.add(JSON.stringify(req?.contents[4]));
+    }
+    expect(roleDeltaSet.size).toBe(4);
+    expect(invReq?.expectedImproverToolName).toBe(IMPROVER_TOOL_NAMES.PROPOSE);
+    expect(domReq?.expectedImproverToolName).toBe(IMPROVER_TOOL_NAMES.PROPOSE);
+    expect(composeReq?.expectedImproverToolName).toBe(IMPROVER_TOOL_NAMES.COMPOSE);
+    expect(reflectReq?.expectedImproverToolName).toBe(IMPROVER_TOOL_NAMES.REFLECT);
+    expect(invReq?.rolePrompt?.startsWith(buildProposeRolePrompt("INV"))).toBe(true);
+    expect(invReq?.rolePrompt).toContain(`Call \`${IMPROVER_TOOL_NAMES.PROPOSE}\``);
+    expect(domReq?.rolePrompt?.startsWith(buildProposeRolePrompt("DOM"))).toBe(true);
+    expect(domReq?.rolePrompt).toContain(`Call \`${IMPROVER_TOOL_NAMES.PROPOSE}\``);
+    expect(composeReq?.rolePrompt?.startsWith("## Probe Comparison")).toBe(true);
+    expect(composeReq?.rolePrompt).toContain(`Call \`${IMPROVER_TOOL_NAMES.COMPOSE}\``);
+    expect(
+      reflectReq?.rolePrompt?.startsWith("## Candidate Decision & Final Rollout Observation"),
+    ).toBe(true);
+    expect(reflectReq?.rolePrompt).toContain(`Call \`${IMPROVER_TOOL_NAMES.REFLECT}\``);
+
+    // 7b. Verify Solver cross-rollout prefix sharing across base / probe-inv / probe-dom / final
     const firstSolverC0Json = JSON.stringify(task1SolverReqs[0]?.contents[0]);
     const firstSolverC1Json = JSON.stringify(task1SolverReqs[0]?.contents[1]);
     const distinctHarnessInstructions = new Set<string>();
 
     for (const req of task1SolverReqs) {
-      expect(req.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+      expect(req.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual(expectedUnifiedToolNames);
       expect(JSON.stringify(req.rawBody.tools)).toBe(firstSolverToolsJson);
+      expect(req.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req.inputPrefixContents)).toBe(firstInputPrefixJson);
       expect(JSON.stringify(req.contents[0])).toBe(firstSolverC0Json);
       expect(JSON.stringify(req.contents[1])).toBe(firstSolverC1Json);
       expect(req.contents[1]).toEqual({
@@ -710,17 +752,23 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
       (r) => r.taskPrompt === task2Prompt && r.kind === "tool-turn",
     );
     expect(task2SolverReqs).toHaveLength(1);
-    expect(task2SolverReqs[0]?.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+    expect(task2SolverReqs[0]?.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+    expect(task2SolverReqs[0]?.toolNames).toEqual(expectedUnifiedToolNames);
+    expect(task2SolverReqs[0]?.toolCallingMode).toBe("AUTO");
     expect(task2SolverReqs[0]?.harnessInstructions).toContain("<harness_instructions>");
     expect(task2SolverReqs[0]?.harnessInstructions).toContain(expectedV2Harness.system);
 
     const task2ImproverReqs = geminiMock.requests.filter(
-      (r) => r.taskPrompt === task2Prompt && r.kind === "json",
+      (r) => r.taskPrompt === task2Prompt && r.kind === "unified-improver",
     );
     expect(task2ImproverReqs.map((r) => r.improverRole)).toEqual(["inv", "dom"]);
+    const task2InputPrefixJson = JSON.stringify(task2SolverReqs[0]?.inputPrefixContents);
     for (const req of task2ImproverReqs) {
-      expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
-      expect(req.contents).toHaveLength(3);
+      expect(req.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual(expectedUnifiedToolNames);
+      expect(req.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req.inputPrefixContents)).toBe(task2InputPrefixJson);
+      expect(req.contents).toHaveLength(5);
       expect(req.sharedPrefix).toContain("## 1. Base Harness (v2)");
       expect(req.sharedPrefix).toContain(TASK1_LIBRARY_ENTRY.cue);
       expect(req.sharedPrefix).toContain(TASK1_LIBRARY_ENTRY.lesson);
@@ -752,10 +800,22 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     expect(libraryRes.body.entries[0]?.confidence).toBe("high");
   });
 
-  it("re-fetches >64 KiB input files on demand in rollout steps while preserving input file metadata in Improver prompts", async () => {
+  it("re-fetches >64 KiB input files on demand in BOTH Solver and ALL 4 Unified Improver steps, shares separated large-file turns byte-for-byte across tasks, and reads >128,000-char omitted files via read_input", async () => {
     const domain = uniqueDomain("e2e-large-inputs");
-    const largeContent = "A".repeat(70 * 1024);
-    const largePrompt = "Inspect >64 KiB input file on demand and submit";
+    const v1Harness = createInitialHarness();
+    const invPatch = buildInvPatch(v1Harness);
+    const appliedInv = applyPatchAndValidate(v1Harness, invPatch);
+    if (!appliedInv.ok) {
+      throw new Error(`Invalid INV patch: ${JSON.stringify(appliedInv.issues)}`);
+    }
+    const invDiff = diffHarnesses(v1Harness, appliedInv.harness);
+
+    const sharedPolicyContent = `SHARED_COMPLIANCE_POLICY_${"P".repeat(70 * 1024 - 25)}`; // 71,680 chars (>64 KiB, >=8K, <=128K)
+    const oversizedLogContent = `OVERSIZED_AUDIT_LOG_${"L".repeat(129_000 - 20)}`; // 129,000 chars (<=128 KiB HTTP limit, >128,000 inline cap -> omitted)
+    expect(sharedPolicyContent.length).toBe(70 * 1024);
+    expect(oversizedLogContent.length).toBe(129_000);
+    const largePrompt1 = "Task 1: Inspect >64 KiB shared policy and >128k omitted log";
+    const largePrompt2 = "Task 2: Reuse >64 KiB shared policy on Q4 events";
     const usageMeta: GeminiUsageMetadata = {
       promptTokenCount: 1_500,
       cachedContentTokenCount: 0,
@@ -768,31 +828,125 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
     await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
     using geminiMock = installGeminiFetchMock((req) => {
       if (req.kind === "tool-turn") {
-        if (req.turnIndex === 0) {
+        if (req.taskPrompt === largePrompt1) {
+          const stage = classifyRolloutStage(req.harnessInstructions ?? "");
+          if (stage === "base") {
+            if (req.turnIndex === 0) {
+              return buildGeminiToolTurnResponse({
+                text: "Reading oversized-log.txt to verify on-demand re-fetch for >128,000-char omitted file.",
+                functionCalls: [
+                  { id: "lg-1", name: "read_input", args: { name: "oversized-log.txt" } },
+                ],
+                usageMetadata: usageMeta,
+              });
+            }
+            const serializedContents = JSON.stringify(req.contents);
+            const match = /"totalChars":(\d+)/.exec(serializedContents);
+            observedReadInputChars = match?.[1] !== undefined ? Number(match[1]) : null;
+            return buildGeminiToolTurnResponse({
+              text: "Submitting base rollout after verifying large inputs.",
+              functionCalls: [
+                {
+                  id: "lg-base-sub",
+                  name: "submit_deliverable",
+                  args: { summary: "Verified large input files in base rollout." },
+                },
+              ],
+              usageMetadata: usageMeta,
+            });
+          }
+
+          // probe-inv / final-rollout: write output.json and submit in the same turn
           return buildGeminiToolTurnResponse({
-            text: "Reading large-input.txt to verify on-demand re-fetch.",
-            functionCalls: [{ id: "lg-1", name: "read_input", args: { name: "large-input.txt" } }],
+            text: `Completing ${stage} rollout in one turn.`,
+            functionCalls: [
+              {
+                id: `lg-${stage}-write-${req.index}`,
+                name: "write_artifact",
+                args: { name: "output.json", content: '{"status":"ok","count":1}' },
+              },
+              {
+                id: `lg-${stage}-sub-${req.index}`,
+                name: "submit_deliverable",
+                args: { summary: `Completed ${stage} rollout with output.json.` },
+              },
+            ],
             usageMetadata: usageMeta,
           });
         }
-        // Inspect tool response returned by executor on turn 2 to confirm real file was loaded
-        const serializedContents = JSON.stringify(req.contents);
-        const match = /"totalChars":(\d+)/.exec(serializedContents);
-        observedReadInputChars = match?.[1] !== undefined ? Number(match[1]) : null;
+
+        // Task 2 Solver
         return buildGeminiToolTurnResponse({
-          text: "Submitting after reading large-input.txt.",
+          text: "Submitting Task 2 deliverable on v2 harness.",
           functionCalls: [
             {
-              id: "lg-2",
+              id: `lg-t2-write-${req.index}`,
+              name: "write_artifact",
+              args: { name: "output.json", content: '{"status":"ok","count":2}' },
+            },
+            {
+              id: `lg-t2-sub-${req.index}`,
               name: "submit_deliverable",
-              args: { summary: "Verified large input file via on-demand re-fetch." },
+              args: { summary: "Verified Task 2 large shared policy." },
             },
           ],
           usageMetadata: usageMeta,
         });
       }
 
-      return buildGeminiJsonResponse(
+      if (req.taskPrompt === largePrompt1) {
+        switch (req.improverRole) {
+          case "inv":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                hypothesis: "Enforce output.json contract via beforeFinish.",
+                patch: invPatch,
+              },
+              usageMeta,
+            );
+          case "dom":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                hypothesis: "No domain skills required.",
+                patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
+              },
+              usageMeta,
+            );
+          case "compose":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                decision: "ADOPT_INV",
+                reasoning: "INV hook ensured structured output.json.",
+                patch: null,
+              },
+              usageMeta,
+            );
+          case "reflect":
+            return buildGeminiImproverResponse(
+              req,
+              {
+                adoptCandidate: true,
+                adoptReasoning: "Final rollout produced verified output.json cleanly.",
+                attributions: invDiff.changes.map((c) => ({
+                  changeId: c.changeId,
+                  verdict: "helped",
+                  observation: `Change ${c.changeId} improved output.json structure.`,
+                })),
+                libraryAction: "NO_ENTRY",
+                libraryEntry: null,
+              },
+              usageMeta,
+            );
+          default:
+            throw new Error(`Unexpected Task 1 role: ${String(req.improverRole)}`);
+        }
+      }
+
+      return buildGeminiImproverResponse(
+        req,
         {
           hypothesis: "No changes needed.",
           patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -801,35 +955,110 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
       );
     });
 
-    const post = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
-      taskId: "large-input-task",
-      prompt: largePrompt,
-      files: { "large-input.txt": largeContent },
+    // Task 1: >64 KiB filesOmitted=true (shared-policy.md 70 KiB separated in turn 0 + oversized-log.txt 129K omitted)
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "large-input-task-1",
+      prompt: largePrompt1,
+      files: {
+        "shared-policy.md": sharedPolicyContent,
+        "oversized-log.txt": oversizedLogContent,
+      },
     });
-    expect(post.res.status).toBe(202);
+    expect(post1.res.status).toBe(202);
 
-    const runDone = await waitForRunTerminal(domain, post.body.runId, {
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
       expectedStatus: "completed",
     });
+
+    // Task 2: same >64 KiB shared-policy.md + small task-specific events_q4.csv
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "large-input-task-2",
+      prompt: largePrompt2,
+      files: {
+        "shared-policy.md": sharedPolicyContent,
+        "events_q4.csv": "id,action\n1,audit\n",
+      },
+    });
+    expect(post2.res.status).toBe(202);
+
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+
     const instances = await introspector.get();
-    expect(instances).toHaveLength(1);
-    await instances[0]?.waitForStatus("complete");
+    expect(instances).toHaveLength(2);
+    for (const instance of instances) {
+      await instance.waitForStatus("complete");
+    }
 
-    expect(runDone.status).toBe("completed");
-    expect(observedReadInputChars).toBe(largeContent.length);
+    expect(run1Done.status).toBe("completed");
+    expect(run1Done.adopted).toBe(true);
+    expect(run2Done.status).toBe("completed");
+    expect(observedReadInputChars).toBe(oversizedLogContent.length);
 
-    // >24,000-char file is omitted from initial Solver message and fetched via read_input
-    const solverReqs = geminiMock.requests.filter((r) => r.kind === "tool-turn");
-    expect(solverReqs).toHaveLength(2);
-    expect(solverReqs[0]?.prompt).toContain(
-      `- large-input.txt (${largeContent.length} chars) (omitted; use read_input)`,
+    // Task 1 Solver (base 2 + probe-inv 1 + final 1 = 4 calls) & ALL 4 Unified Improver calls (inv, dom, compose, reflect):
+    // shared-policy.md (70 KiB) separated in contents[0..1], oversized-log.txt (129K > 128K) omitted in contents[2]
+    const task1SolverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === largePrompt1 && r.kind === "tool-turn",
     );
-    expect(solverReqs[0]?.prompt).not.toContain('name="large-input.txt"');
+    const task1ImproverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === largePrompt1 && r.kind === "unified-improver",
+    );
+    expect(task1SolverReqs).toHaveLength(4);
+    expect(task1ImproverReqs.map((r) => r.improverRole)).toEqual([
+      "inv",
+      "dom",
+      "compose",
+      "reflect",
+    ]);
 
-    const improverReqs = geminiMock.requests.filter((r) => r.kind === "json");
-    expect(improverReqs).toHaveLength(2);
-    for (const req of improverReqs) {
-      expect(req.sharedPrefix).toContain(`- large-input.txt (${largeContent.length} chars)`);
+    // 4-turn inputPrefixContents: [shared-policy.md, docAck, available+task, ctxAck]
+    const expectedUnifiedToolNames = UNIFIED_FUNCTION_DECLARATIONS.map((d) => d.name);
+    const firstToolsJson = JSON.stringify(task1SolverReqs[0]?.rawBody.tools);
+    expect(task1SolverReqs[0]?.inputPrefixContents).toHaveLength(4);
+    expect(task1SolverReqs[0]?.contents).toHaveLength(5); // 4 prefix + harness_instructions
+    expect(task1SolverReqs[0]?.contents[1]).toEqual({
+      role: "model",
+      parts: [{ text: SOLVER_SHARED_DOC_ACK_TEXT }],
+    });
+    expect(task1SolverReqs[0]?.prompt).toContain(
+      `- shared-policy.md (${sharedPolicyContent.length} chars) (inlined above)`,
+    );
+    expect(task1SolverReqs[0]?.prompt).toContain(
+      `- oversized-log.txt (${oversizedLogContent.length} chars) (omitted; use read_input)`,
+    );
+    expect(task1SolverReqs[0]?.prompt).not.toContain('name="oversized-log.txt"');
+
+    // ALL Solver rollouts AND ALL 4 Unified Improver stages share byte-identical systemInstruction, tools (AUTO), and 4-turn inputPrefixContents!
+    const expectedTask1PrefixJson = JSON.stringify(task1SolverReqs[0]?.inputPrefixContents);
+    const expectedSharedDocTurnsJson = JSON.stringify(
+      task1SolverReqs[0]?.inputPrefixContents.slice(0, 2),
+    );
+    for (const req of [...task1SolverReqs, ...task1ImproverReqs]) {
+      expect(req.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual(expectedUnifiedToolNames);
+      expect(JSON.stringify(req.rawBody.tools)).toBe(firstToolsJson);
+      expect(req.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req.inputPrefixContents)).toBe(expectedTask1PrefixJson);
+    }
+    for (const req of task1ImproverReqs) {
+      expect(req.contents).toHaveLength(7); // 4 inputPrefix + improver_context + ack + roleDelta
+      expect(req.sharedPrefix).toContain(
+        `- shared-policy.md (${sharedPolicyContent.length} chars)`,
+      );
+      expect(req.sharedPrefix).toContain(
+        `- oversized-log.txt (${oversizedLogContent.length} chars)`,
+      );
+    }
+
+    // Cross-Task cache sharing: Task 2 Solver & Improver have byte-identical leading turns [0..1] (70 KiB shared-policy.md + docAck)
+    const task2Reqs = geminiMock.requests.filter((r) => r.taskPrompt === largePrompt2);
+    expect(task2Reqs).toHaveLength(3); // 1 solver + 2 unified improver
+    for (const req of task2Reqs) {
+      expect(req.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(JSON.stringify(req.rawBody.tools)).toBe(firstToolsJson);
+      expect(req.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req.inputPrefixContents.slice(0, 2))).toBe(expectedSharedDocTurnsJson);
     }
   });
 
@@ -860,7 +1089,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
         events.push("inv:start");
         await invGate.wait();
         events.push("inv:end");
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "No INV edits needed.",
             patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -872,7 +1102,8 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
       if (req.improverRole === "dom") {
         events.push("dom:start");
         events.push("dom:end");
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "No DOM edits needed.",
             patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -916,10 +1147,13 @@ describe("A-2 Scenario 1: Same-domain 2 consecutive tasks full 6-step E2E (FIFO,
 
     const invReq = geminiMock.requests.find((r) => r.improverRole === "inv");
     const domReq = geminiMock.requests.find((r) => r.improverRole === "dom");
-    expect(invReq?.contents).toHaveLength(3);
-    expect(domReq?.contents).toHaveLength(3);
-    expect(JSON.stringify(domReq?.contents[0])).toBe(JSON.stringify(invReq?.contents[0]));
-    expect(JSON.stringify(domReq?.contents[1])).toBe(JSON.stringify(invReq?.contents[1]));
+    expect(invReq?.kind).toBe("unified-improver");
+    expect(domReq?.kind).toBe("unified-improver");
+    expect(invReq?.contents).toHaveLength(5);
+    expect(domReq?.contents).toHaveLength(5);
+    expect(JSON.stringify(domReq?.contents.slice(0, 4))).toBe(
+      JSON.stringify(invReq?.contents.slice(0, 4)),
+    );
   });
 });
 
@@ -1000,7 +1234,8 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
 
       switch (req.improverRole) {
         case "inv":
-          return buildGeminiJsonResponse(
+          return buildGeminiImproverResponse(
+            req,
             {
               hypothesis: "Try adding beforeFinish hook for output.json.",
               patch: invPatch,
@@ -1008,7 +1243,8 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
             uInv,
           );
         case "dom":
-          return buildGeminiJsonResponse(
+          return buildGeminiImproverResponse(
+            req,
             {
               hypothesis: "No domain skills needed.",
               patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -1016,7 +1252,8 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
             uDom,
           );
         case "compose":
-          return buildGeminiJsonResponse(
+          return buildGeminiImproverResponse(
+            req,
             {
               decision: "KEEP_BASE",
               reasoning: "Base rollout already satisfied task without extra overhead.",
@@ -1048,11 +1285,11 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
     // Step 5 final-rollout and Step 6 reflect must NEVER call Gemini or appear in run_steps
     expect(geminiMock.requests.some((r) => r.improverRole === "reflect")).toBe(false);
     expect(geminiMock.requests.filter((r) => r.kind === "tool-turn")).toHaveLength(2); // base + probe-inv only
-    expect(geminiMock.requests.filter((r) => r.kind === "json")).toHaveLength(3); // inv + dom + compose only
+    expect(geminiMock.requests.filter((r) => r.kind === "unified-improver")).toHaveLength(3); // inv + dom + compose only
 
     // DOM had !diff.hasChanges -> Compose role delta must NOT duplicate baseRollout trajectory/artifacts for DOM
     const composeReq = geminiMock.requests.find((r) => r.improverRole === "compose");
-    expect(composeReq?.contents).toHaveLength(3);
+    expect(composeReq?.contents).toHaveLength(5);
     expect(composeReq?.rolePrompt).toContain('<untrusted_data kind="inv_probe_trajectory">');
     expect(composeReq?.rolePrompt).toContain('<untrusted_data kind="inv_probe_artifacts">');
     expect(composeReq?.rolePrompt).not.toContain('kind="dom_probe_trajectory"');
@@ -1143,7 +1380,8 @@ describe("A-2 Scenario 2: KEEP_BASE path skips Step 5/6 LLM and avoids adding sk
       }
 
       if (req.improverRole === "inv" || req.improverRole === "dom") {
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "No changes needed.",
             patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -1229,7 +1467,8 @@ describe("A-2 Scenario 3: Runtime model & maxToolTurns config override propagati
         });
       }
 
-      return buildGeminiJsonResponse(
+      return buildGeminiImproverResponse(
+        req,
         {
           hypothesis: "No changes needed.",
           patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -1275,6 +1514,7 @@ describe("A-2 Scenario 3: Runtime model & maxToolTurns config override propagati
     expect(run1Done.deliverable?.status).toBe("max_turns_exceeded");
     expect(run1Done.deliverable?.metrics.turns).toBe(6);
 
+    const expectedExecutorToolNames = EXECUTOR_FUNCTION_DECLARATIONS.map((d) => d.name);
     const run1SolverReqs = geminiMock.requests.filter(
       (r) => r.taskPrompt === run1Prompt && r.kind === "tool-turn",
     );
@@ -1283,14 +1523,65 @@ describe("A-2 Scenario 3: Runtime model & maxToolTurns config override propagati
     );
     expect(run1SolverReqs).toHaveLength(6);
     expect(run1ImproverReqs).toHaveLength(2);
+    // solverModel ("gemini-4-neon") !== improverModel ("gemini-4-carbon") -> automatic 2-pool fallback!
     for (const req of run1SolverReqs) {
       expect(req.pathname).toContain("/models/gemini-4-neon:generateContent");
       expect(req.model).toBe("gemini-4-neon");
+      expect(req.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual(expectedExecutorToolNames);
     }
     for (const req of run1ImproverReqs) {
       expect(req.pathname).toContain("/models/gemini-4-carbon:generateContent");
       expect(req.model).toBe("gemini-4-carbon");
+      expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
+      expect(req.toolNames).toEqual([]);
+      expect(
+        (req.rawBody.generationConfig as Record<string, unknown> | undefined)?.responseMimeType,
+      ).toBe("application/json");
+      expect(req.contents).toHaveLength(3);
+      expect(req.contents[1]).toEqual({
+        role: "model",
+        parts: [{ text: SHARED_PREFIX_ACK_TEXT }],
+      });
     }
+    expect(Object.isFrozen(UNIFIED_FUNCTION_DECLARATIONS)).toBe(true);
+    expect(UNIFIED_FUNCTION_DECLARATIONS).toHaveLength(8);
+    expect(
+      isUnifiedCachePoolEnabled({
+        runId: "r-check",
+        domain,
+        taskId: "t-check",
+        config: {
+          solverModel: "gemini-4-neon",
+          improverModel: "gemini-4-carbon",
+          maxToolTurns: 6,
+        },
+        input: { prompt: "p", files: {} },
+        filesOmitted: false,
+        inputFileLengths: {},
+        baseHarnessVersion: 1,
+        baseHarness: createInitialHarness(),
+        libraryEntries: [],
+      }),
+    ).toBe(false);
+    expect(
+      isUnifiedCachePoolEnabled({
+        runId: "r-check-2",
+        domain,
+        taskId: "t-check-2",
+        config: {
+          solverModel: "gemini-4-carbon",
+          improverModel: "gemini-4-carbon",
+          maxToolTurns: 6,
+        },
+        input: { prompt: "p", files: {} },
+        filesOmitted: false,
+        inputFileLengths: {},
+        baseHarnessVersion: 1,
+        baseHarness: createInitialHarness(),
+        libraryEntries: [],
+      }),
+    ).toBe(true);
 
     // 3. Run 2 overrides solverModel per request while inheriting improverModel and maxToolTurns
     const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
@@ -1326,13 +1617,55 @@ describe("A-2 Scenario 3: Runtime model & maxToolTurns config override propagati
     expect(run2ImproverReqs).toHaveLength(2);
     expect(run2SolverReqs[0]?.pathname).toContain("/models/gemini-3.5-flash-lite:generateContent");
     expect(run2SolverReqs[0]?.model).toBe("gemini-3.5-flash-lite");
+    expect(run2SolverReqs[0]?.systemInstruction).toBe(STATIC_SOLVER_SYSTEM_INSTRUCTION);
+    expect(run2SolverReqs[0]?.toolNames).toEqual(expectedExecutorToolNames);
     for (const req of run2ImproverReqs) {
       expect(req.pathname).toContain("/models/gemini-4-carbon:generateContent");
       expect(req.model).toBe("gemini-4-carbon");
+      expect(req.systemInstruction).toBe(SHARED_IMPROVER_SYSTEM_INSTRUCTION);
+      expect(req.contents).toHaveLength(3);
+      expect(req.contents[1]).toEqual({
+        role: "model",
+        parts: [{ text: SHARED_PREFIX_ACK_TEXT }],
+      });
+    }
+
+    // 4. Matching solverModel === improverModel via per-task override re-enables Unified Pool automatically
+    const run3Prompt = "Config run 3: matching models re-enable unified cache pool";
+    const post3 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "cfg-unified-reenable-run",
+      prompt: run3Prompt,
+      config: {
+        solverModel: "gemini-4-carbon",
+      },
+    });
+    expect(post3.res.status).toBe(202);
+    expect(post3.body.effectiveConfig).toEqual({
+      solverModel: "gemini-4-carbon",
+      improverModel: "gemini-4-carbon",
+      maxToolTurns: 6,
+    });
+    await waitForRunTerminal(domain, post3.body.runId, { expectedStatus: "completed" });
+    const run3SolverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === run3Prompt && r.kind === "tool-turn",
+    );
+    const run3UnifiedImproverReqs = geminiMock.requests.filter(
+      (r) => r.taskPrompt === run3Prompt && r.kind === "unified-improver",
+    );
+    expect(run3SolverReqs).toHaveLength(1);
+    expect(run3UnifiedImproverReqs).toHaveLength(2);
+    expect(run3SolverReqs[0]?.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+    for (const req of run3UnifiedImproverReqs) {
+      expect(req.model).toBe("gemini-4-carbon");
+      expect(req.systemInstruction).toBe(STATIC_UNIFIED_SYSTEM_INSTRUCTION);
+      expect(req.toolCallingMode).toBe("AUTO");
+      expect(JSON.stringify(req.inputPrefixContents)).toBe(
+        JSON.stringify(run3SolverReqs[0]?.inputPrefixContents),
+      );
     }
 
     const instances = await introspector.get();
-    expect(instances).toHaveLength(2);
+    expect(instances).toHaveLength(3);
     for (const instance of instances) {
       await instance.waitForStatus("complete");
     }
@@ -1401,7 +1734,8 @@ describe("A-2 Scenario 4: Non-retryable LLM errors (400 / 404) fail once without
           });
         }
 
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "No changes needed.",
             patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },
@@ -1556,17 +1890,20 @@ describe("A-2 Scenario 5: Cross-domain parallel execution with independent persi
 
         switch (req.improverRole) {
           case "inv":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               { hypothesis: "Domain A INV hook.", patch: invPatch },
               usageMeta,
             );
           case "dom":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               { hypothesis: "Domain A DOM skill.", patch: domPatch },
               usageMeta,
             );
           case "compose":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 decision: "SYNTHESIZE",
                 reasoning: "Combine Domain A INV and DOM proposals.",
@@ -1575,7 +1912,8 @@ describe("A-2 Scenario 5: Cross-domain parallel execution with independent persi
               usageMeta,
             );
           case "reflect":
-            return buildGeminiJsonResponse(
+            return buildGeminiImproverResponse(
+              req,
               {
                 adoptCandidate: true,
                 adoptReasoning: "Domain A final rollout improved cleanly.",
@@ -1608,7 +1946,8 @@ describe("A-2 Scenario 5: Cross-domain parallel execution with independent persi
             usageMetadata: usageMeta,
           });
         }
-        return buildGeminiJsonResponse(
+        return buildGeminiImproverResponse(
+          req,
           {
             hypothesis: "Domain B requires no harness edits.",
             patch: { rationale: "No-op.", system: null, skillOps: [], hookOps: [] },

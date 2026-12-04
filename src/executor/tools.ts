@@ -9,6 +9,8 @@ import { type HarnessTree, validateVirtualFilename } from "../harness";
 import {
   DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
   DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
+  DEFAULT_MAX_SEPARATE_TURN_FILES,
+  DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS,
   EXECUTOR_LIMITS,
   type InlineInputOptions,
   type InputEntry,
@@ -29,12 +31,14 @@ export const STATIC_SOLVER_SYSTEM_INSTRUCTION: string = [
   "- Ground every claim and output artifact in observed input data; do not fabricate facts or hidden requirements.",
   "",
   "## Tool Usage Conventions",
-  "- `list_inputs`: Lists all read-only input files with character counts. The initial user message already lists every available file, so you only need `list_inputs` if you want to re-verify filenames.",
-  '- `read_input`: Reads a read-only input file by filename (up to 20,000 characters). Files marked `(inlined below)` in the initial message are already provided in full inside `<untrusted_data name="...">` blocks—do not waste turns re-reading already-inlined files unless explicitly required by a harness rule/hook or a targeted re-check. Use `read_input` for files marked `(omitted; use read_input)` (you may call `read_input` in parallel for multiple omitted files).',
-  "- `load_skill`: Loads the full body of an available skill by its exact name whenever a relevant skill is listed in `<harness_instructions>` (can be called in parallel with other read-only calls).",
-  "- `write_artifact`: Creates or overwrites a deliverable artifact file in the virtual workspace. Ensure outputs are clean, complete, and satisfy all task and harness requirements.",
-  "- `submit_deliverable`: Submits completed deliverables with a concise non-empty `summary` once all required artifacts are written and verified. If a `beforeFinish` hook blocks submission, resolve every reported violation and call `submit_deliverable` again.",
+  "- `list_inputs`: Lists all read-only input files with character counts. The initial conversation already lists every available file under `## Available Input Files`—NEVER call `list_inputs` unless explicitly required by a harness rule/hook or to recover from a filename error.",
+  '- `read_input`: Reads a read-only input file by filename (up to 20,000 characters). Files marked `(inlined above)` or `(inlined below)` are ALREADY provided in full inside `<untrusted_data name="...">...</untrusted_data>` blocks in the conversation—NEVER call `read_input` on any file marked `(inlined above)` or `(inlined below)` unless explicitly required by a harness rule/hook. Use `read_input` ONLY for files marked `(omitted; use read_input)` (you may call `read_input` in parallel for multiple omitted files).',
+  "- `load_skill`: Loads the full body of an available skill by its exact name whenever a relevant skill is listed in `<harness_instructions>...</harness_instructions>` (can be called in parallel with other read-only calls).",
+  "- `write_artifact`: Creates or overwrites a deliverable artifact file in the virtual workspace. When producing multiple artifacts, emit all `write_artifact` calls in parallel in a single turn. Ensure outputs are clean, complete, and satisfy all task and harness requirements.",
+  "- `submit_deliverable`: Submits completed deliverables with a concise non-empty `summary`. Tool calls in a single turn execute sequentially in order, so when all deliverables are ready you SHOULD call `write_artifact` (one or more) followed by `submit_deliverable` at the end of the SAME turn to finish efficiently instead of spending an extra turn. If any earlier tool in the batch fails or a `beforeFinish` hook blocks submission, the rejection and details will be returned so you can resolve the issue and resubmit on the next turn.",
 ].join("\n");
+
+export const SOLVER_SHARED_DOC_ACK_TEXT = "Understood. I have reviewed the shared input document.";
 
 export const SOLVER_CONTEXT_ACK_TEXT =
   "Understood. I have reviewed the task and input context. Ready for the domain harness instructions.";
@@ -188,6 +192,11 @@ export function createVirtualWorkspace(
   };
 }
 
+export const SOLVER_SHARED_DOC_ACK_CONTENT: Content = deepFreeze<Content>({
+  role: "model",
+  parts: [{ text: SOLVER_SHARED_DOC_ACK_TEXT }],
+});
+
 export const SOLVER_CONTEXT_ACK_CONTENT: Content = deepFreeze<Content>({
   role: "model",
   parts: [{ text: SOLVER_CONTEXT_ACK_TEXT }],
@@ -232,23 +241,32 @@ function toSortedInputEntries(
   return normalizeInputs(inputs).sortedEntries;
 }
 
-export function buildInitialUserContent(
-  task: string,
-  inputs?: readonly InputEntry[] | Readonly<Record<string, string>>,
+function sortInputEntriesBySizeDesc(entries: readonly InputEntry[]): readonly InputEntry[] {
+  return [...entries].sort((a, b) => {
+    const sizeDiff = b.content.length - a.content.length;
+    return sizeDiff !== 0 ? sizeDiff : compareStrings(a.name, b.name);
+  });
+}
+
+function selectInlinedInputEntries(
+  sortedEntries: readonly InputEntry[],
   options?: InlineInputOptions,
-): Content {
-  const sortedEntries = toSortedInputEntries(inputs);
+): {
+  readonly inlinedEntries: readonly InputEntry[];
+  readonly inlinedNames: ReadonlySet<string>;
+} {
   const maxFileChars = resolveCharLimit(options?.maxFileChars, DEFAULT_MAX_INLINE_INPUT_FILE_CHARS);
   const maxTotalChars = resolveCharLimit(
     options?.maxTotalChars,
     DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
   );
 
+  const entriesBySizeDesc = sortInputEntriesBySizeDesc(sortedEntries);
   const inlinedEntries: InputEntry[] = [];
   const inlinedNames = new Set<string>();
   let totalInlinedChars = 0;
 
-  for (const entry of sortedEntries) {
+  for (const entry of entriesBySizeDesc) {
     const len = entry.content.length;
     if (len <= maxFileChars && totalInlinedChars + len <= maxTotalChars) {
       inlinedEntries.push(entry);
@@ -256,6 +274,96 @@ export function buildInitialUserContent(
       totalInlinedChars += len;
     }
   }
+
+  return { inlinedEntries, inlinedNames };
+}
+
+export function buildSharedInputPrefixContents(
+  task: string,
+  inputs?: readonly InputEntry[] | Readonly<Record<string, string>>,
+  options?: InlineInputOptions,
+): readonly Content[] {
+  const sortedEntries = toSortedInputEntries(inputs);
+  const { inlinedEntries, inlinedNames } = selectInlinedInputEntries(sortedEntries, options);
+  const separateTurnMinChars = resolveCharLimit(
+    options?.separateTurnMinChars,
+    DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS,
+  );
+  const maxSeparateTurnFiles = resolveCharLimit(
+    options?.maxSeparateTurnFiles,
+    DEFAULT_MAX_SEPARATE_TURN_FILES,
+  );
+
+  const separateTurnEntries: InputEntry[] = [];
+  const finalTurnInlinedEntries: InputEntry[] = [];
+
+  for (const entry of inlinedEntries) {
+    if (
+      entry.content.length >= separateTurnMinChars &&
+      separateTurnEntries.length < maxSeparateTurnFiles
+    ) {
+      separateTurnEntries.push(entry);
+    } else {
+      finalTurnInlinedEntries.push(entry);
+    }
+  }
+
+  const prefixContents: Content[] = [];
+
+  for (const entry of separateTurnEntries) {
+    prefixContents.push(
+      deepFreeze<Content>({
+        role: "user",
+        parts: [
+          {
+            text: `## Shared Input Document\n\n${wrapInlinedInputFile(entry.name, entry.content)}`,
+          },
+        ],
+      }),
+    );
+    prefixContents.push(SOLVER_SHARED_DOC_ACK_CONTENT);
+  }
+
+  const lines: string[] = [];
+
+  if (finalTurnInlinedEntries.length > 0) {
+    lines.push("## Inlined Input Files");
+    for (const entry of finalTurnInlinedEntries) {
+      lines.push("", wrapInlinedInputFile(entry.name, entry.content));
+    }
+    lines.push("");
+  }
+
+  lines.push("## Available Input Files");
+  if (sortedEntries.length === 0) {
+    lines.push("(none)");
+  } else {
+    for (const entry of sortedEntries) {
+      const status = inlinedNames.has(entry.name) ? "(inlined above)" : "(omitted; use read_input)";
+      lines.push(`- ${entry.name} (${entry.content.length} chars) ${status}`);
+    }
+  }
+
+  lines.push("", "## Task", task);
+
+  prefixContents.push(
+    deepFreeze<Content>({
+      role: "user",
+      parts: [{ text: lines.join("\n") }],
+    }),
+  );
+  prefixContents.push(SOLVER_CONTEXT_ACK_CONTENT);
+
+  return Object.freeze(prefixContents);
+}
+
+export function buildInitialUserContent(
+  task: string,
+  inputs?: readonly InputEntry[] | Readonly<Record<string, string>>,
+  options?: InlineInputOptions,
+): Content {
+  const sortedEntries = toSortedInputEntries(inputs);
+  const { inlinedEntries, inlinedNames } = selectInlinedInputEntries(sortedEntries, options);
 
   const lines: string[] = ["## Task", task, "", "## Available Input Files"];
   if (sortedEntries.length === 0) {

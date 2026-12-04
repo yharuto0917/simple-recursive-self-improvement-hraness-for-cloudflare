@@ -1,6 +1,6 @@
 import { type Content, type FunctionCall, type Part, type Schema, Type } from "@google/genai";
 import { type LlmClient, LlmJsonParseError, type TokenUsage } from "../llm";
-import { SOLVER_CONTEXT_ACK_TEXT } from "./tools";
+import { SOLVER_CONTEXT_ACK_TEXT, SOLVER_SHARED_DOC_ACK_TEXT } from "./tools";
 import {
   type CompactionLimits,
   type CompactionSummarySource,
@@ -544,27 +544,55 @@ function extractPlainText(content: Content | undefined): string {
   return (content?.parts ?? []).map((p) => (typeof p.text === "string" ? p.text : "")).join("");
 }
 
-function hasThreeTurnSolverPrefix(contents: readonly Content[]): boolean {
+function hasFunctionCall(content: Content | undefined): boolean {
+  return (content?.parts ?? []).some((p) => p.functionCall !== undefined);
+}
+
+function hasFunctionResponse(content: Content | undefined): boolean {
+  return (content?.parts ?? []).some((p) => p.functionResponse !== undefined);
+}
+
+function detectSolverPrefixLength(contents: readonly Content[]): number | null {
   if (contents.length < SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS) {
-    return false;
+    return null;
   }
-  const c0 = contents[0];
-  const c1 = contents[1];
-  const c2 = contents[2];
-  if (c0?.role !== "user" || c1?.role !== "model" || c2?.role !== "user") {
-    return false;
+
+  let idx = 0;
+  while (idx + 2 < contents.length) {
+    const userContent = contents[idx];
+    const modelContent = contents[idx + 1];
+    const nextContent = contents[idx + 2];
+
+    if (
+      userContent?.role !== "user" ||
+      modelContent?.role !== "model" ||
+      nextContent?.role !== "user"
+    ) {
+      return null;
+    }
+    if (hasFunctionResponse(userContent) || hasFunctionCall(modelContent)) {
+      return null;
+    }
+
+    const modelText = extractPlainText(modelContent);
+    if (modelText === SOLVER_SHARED_DOC_ACK_TEXT) {
+      idx += 2;
+      continue;
+    }
+
+    if (hasFunctionResponse(nextContent)) {
+      return null;
+    }
+
+    const nextText = extractPlainText(nextContent);
+    if (modelText === SOLVER_CONTEXT_ACK_TEXT || nextText.includes("<harness_instructions>")) {
+      return idx + 3;
+    }
+
+    return null;
   }
-  const c1Parts = c1.parts ?? [];
-  const c2Parts = c2.parts ?? [];
-  if (
-    c1Parts.some((p) => p.functionCall !== undefined) ||
-    c2Parts.some((p) => p.functionResponse !== undefined)
-  ) {
-    return false;
-  }
-  const c1Text = extractPlainText(c1);
-  const c2Text = extractPlainText(c2);
-  return c1Text === SOLVER_CONTEXT_ACK_TEXT || c2Text.includes("<harness_instructions>");
+
+  return null;
 }
 
 function resolvePreserveHeadContents(
@@ -574,9 +602,7 @@ function resolvePreserveHeadContents(
   if (limits?.preserveHeadContents !== undefined) {
     return limits.preserveHeadContents;
   }
-  return hasThreeTurnSolverPrefix(contents)
-    ? SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS
-    : LEGACY_PRESERVE_HEAD_CONTENTS;
+  return detectSolverPrefixLength(contents) ?? LEGACY_PRESERVE_HEAD_CONTENTS;
 }
 
 function preparePhaseAOrNeedPhaseB(

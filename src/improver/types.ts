@@ -1,3 +1,4 @@
+import type { Content, FunctionDeclaration } from "@google/genai";
 import type { RolloutResult } from "../executor";
 import type { HarnessDiff, HarnessPatch, HarnessTree, HarnessValidationIssue } from "../harness";
 import type { LlmClient, TokenUsageSummary } from "../llm";
@@ -70,6 +71,12 @@ export interface ReflectEvaluation {
   readonly tokenUsage: TokenUsageSummary;
 }
 
+export interface UnifiedImproverPoolConfig {
+  readonly systemInstruction: string;
+  readonly tools: readonly FunctionDeclaration[];
+  readonly inputPrefixContents: readonly Content[];
+}
+
 export interface ProposeHarnessParams {
   readonly llm: LlmClient;
   readonly model: string;
@@ -77,6 +84,7 @@ export interface ProposeHarnessParams {
   readonly baseHarness: HarnessTree;
   readonly sharedPrefix: string;
   readonly temperature?: number;
+  readonly unifiedPool?: UnifiedImproverPoolConfig;
 }
 
 export interface ComposeHarnessParams {
@@ -84,11 +92,13 @@ export interface ComposeHarnessParams {
   readonly model: string;
   readonly baseHarness: HarnessTree;
   readonly sharedPrefix: string;
+  readonly baseRollout?: RolloutResult;
   readonly invResult: ProposeResult;
   readonly invRollout: RolloutResult;
   readonly domResult: ProposeResult;
   readonly domRollout: RolloutResult;
   readonly temperature?: number;
+  readonly unifiedPool?: UnifiedImproverPoolConfig;
 }
 
 export interface ReflectOnRolloutParams {
@@ -99,6 +109,7 @@ export interface ReflectOnRolloutParams {
   readonly baseRollout: RolloutResult;
   readonly finalRollout: RolloutResult;
   readonly temperature?: number;
+  readonly unifiedPool?: UnifiedImproverPoolConfig;
 }
 
 export interface EvaluateReflectGuardsInput {

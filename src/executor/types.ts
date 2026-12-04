@@ -1,4 +1,4 @@
-import type { Content } from "@google/genai";
+import type { Content, FunctionDeclaration } from "@google/genai";
 import type { HarnessTree, ToolName } from "../harness";
 import type { LlmClient, TokenUsage, TokenUsageSummary } from "../llm";
 
@@ -27,12 +27,16 @@ export interface RolloutResult {
   readonly metrics: RolloutMetrics;
 }
 
-export const DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS = 48_000;
-export const DEFAULT_MAX_INLINE_INPUT_FILE_CHARS = 24_000;
+export const DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS = 200_000;
+export const DEFAULT_MAX_INLINE_INPUT_FILE_CHARS = 128_000;
+export const DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS = 8_000;
+export const DEFAULT_MAX_SEPARATE_TURN_FILES = 3;
 
 export interface InlineInputOptions {
   readonly maxTotalChars?: number;
   readonly maxFileChars?: number;
+  readonly separateTurnMinChars?: number;
+  readonly maxSeparateTurnFiles?: number;
 }
 
 export interface RunRolloutParams {
@@ -45,10 +49,12 @@ export interface RunRolloutParams {
   readonly maxToolTurns?: number;
   readonly temperature?: number;
   readonly inlineInputOptions?: InlineInputOptions;
+  readonly systemInstructionOverride?: string;
+  readonly toolsOverride?: readonly FunctionDeclaration[];
 }
 
 export const SHORT_TERM_MEMORY_LIMITS = Object.freeze({
-  COMPACTION_TRIGGER_CHARS: 180_000,
+  COMPACTION_TRIGGER_CHARS: 360_000,
   PRESERVE_HEAD_CONTENTS: 3,
   PRESERVE_TAIL_TURNS: 2,
   COMPACTED_TOOL_OUTPUT_PREVIEW_CHARS: 1_200,

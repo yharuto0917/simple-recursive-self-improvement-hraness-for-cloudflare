@@ -1,17 +1,26 @@
 import { NonRetryableError } from "cloudflare:workflows";
+import type { FunctionDeclaration } from "@google/genai";
 import type { AgentWorkflowStep } from "agents/workflows";
 import type { DomainHarnessAgent } from "../agent";
-import { type RolloutResult, runRollout } from "../executor";
+import {
+  buildSharedInputPrefixContents,
+  EXECUTOR_FUNCTION_DECLARATIONS,
+  type RolloutResult,
+  runRollout,
+} from "../executor";
 import type { HarnessTree } from "../harness";
 import {
   type ComposeResult,
   composeHarness,
+  IMPROVER_FUNCTION_DECLARATIONS,
   type ProposeResult,
   proposeHarness,
   type ReflectEvaluation,
   reflectOnRollout,
+  type UnifiedImproverPoolConfig,
 } from "../improver";
 import { createGeminiLlmClient, type LlmClient } from "../llm";
+import { STATIC_UNIFIED_SYSTEM_INSTRUCTION } from "../prompts";
 import {
   buildRunSharedPrefix,
   createSkippedComposeResult,
@@ -68,9 +77,42 @@ export interface ExecuteReflectStepOptions {
   readonly finalRollout: RolloutResult;
 }
 
+export const UNIFIED_FUNCTION_DECLARATIONS: readonly FunctionDeclaration[] = Object.freeze([
+  ...EXECUTOR_FUNCTION_DECLARATIONS,
+  ...IMPROVER_FUNCTION_DECLARATIONS,
+]);
+
+export function isUnifiedCachePoolEnabled(ctxState: WorkflowRunContextState): boolean {
+  return ctxState.config.solverModel === ctxState.config.improverModel;
+}
+
 function createStepLlmClient(env: Env): LlmClient {
   const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY : "";
   return createGeminiLlmClient(apiKey);
+}
+
+async function resolveRunInputFiles(
+  agent: HarnessAgentStub,
+  ctxState: WorkflowRunContextState,
+): Promise<Readonly<Record<string, string>>> {
+  return ctxState.filesOmitted
+    ? (await agent.getRunExecutionContext(ctxState.runId)).input.files
+    : ctxState.input.files;
+}
+
+async function resolveUnifiedImproverPoolConfig(
+  agent: HarnessAgentStub,
+  ctxState: WorkflowRunContextState,
+): Promise<UnifiedImproverPoolConfig | undefined> {
+  if (!isUnifiedCachePoolEnabled(ctxState)) {
+    return undefined;
+  }
+  const inputs = await resolveRunInputFiles(agent, ctxState);
+  return {
+    systemInstruction: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
+    tools: UNIFIED_FUNCTION_DECLARATIONS,
+    inputPrefixContents: buildSharedInputPrefixContents(ctxState.input.prompt, inputs),
+  };
 }
 
 export function runLlmStep<T extends Rpc.Serializable<T>>(
@@ -112,9 +154,8 @@ export function executeRolloutStep(
   opts: ExecuteRolloutStepOptions,
 ): Promise<RolloutResult> {
   return runLlmStep(step, opts.workflowStepName, async () => {
-    const inputs = opts.ctxState.filesOmitted
-      ? (await agent.getRunExecutionContext(opts.ctxState.runId)).input.files
-      : opts.ctxState.input.files;
+    const inputs = await resolveRunInputFiles(agent, opts.ctxState);
+    const unified = isUnifiedCachePoolEnabled(opts.ctxState);
 
     const llm = createStepLlmClient(env);
     const rollout = await runRollout({
@@ -124,6 +165,12 @@ export function executeRolloutStep(
       inputs,
       model: opts.ctxState.config.solverModel,
       maxToolTurns: opts.ctxState.config.maxToolTurns,
+      ...(unified
+        ? {
+            systemInstructionOverride: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
+            toolsOverride: UNIFIED_FUNCTION_DECLARATIONS,
+          }
+        : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, opts.runStepName, rollout);
@@ -145,12 +192,14 @@ export function executeProposeStep(
   return runLlmStep(step, workflowStepName, async () => {
     const llm = createStepLlmClient(env);
     const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
+    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
     const result = await proposeHarness({
       llm,
       model: opts.ctxState.config.improverModel,
       role,
       baseHarness: opts.ctxState.baseHarness,
       sharedPrefix,
+      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, runStepName, result);
@@ -175,15 +224,18 @@ export function executeComposeStep(
   return runLlmStep(step, WORKFLOW_STEP_NAMES.COMPOSE, async () => {
     const llm = createStepLlmClient(env);
     const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
+    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
     const result = await composeHarness({
       llm,
       model: opts.ctxState.config.improverModel,
       baseHarness: opts.ctxState.baseHarness,
       sharedPrefix,
+      baseRollout: opts.baseRollout,
       invResult: opts.invResult,
       invRollout: opts.invRollout,
       domResult: opts.domResult,
       domRollout: opts.domRollout,
+      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, "compose", result);
@@ -200,6 +252,7 @@ export function executeReflectStep(
   return runLlmStep(step, WORKFLOW_STEP_NAMES.REFLECT, async () => {
     const llm = createStepLlmClient(env);
     const sharedPrefix = buildRunSharedPrefix(opts.ctxState, opts.baseRollout);
+    const unifiedPool = await resolveUnifiedImproverPoolConfig(agent, opts.ctxState);
     const result = await reflectOnRollout({
       llm,
       model: opts.ctxState.config.improverModel,
@@ -207,6 +260,7 @@ export function executeReflectStep(
       composeResult: opts.composeResult,
       baseRollout: opts.baseRollout,
       finalRollout: opts.finalRollout,
+      ...(unifiedPool !== undefined ? { unifiedPool } : {}),
     });
 
     await agent.saveRunStep(opts.ctxState.runId, "reflect", result);
