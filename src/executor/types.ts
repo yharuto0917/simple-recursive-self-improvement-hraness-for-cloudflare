@@ -1,4 +1,4 @@
-import type { Content } from "@google/genai";
+import type { Content, FunctionDeclaration } from "@google/genai";
 import type { HarnessTree, ToolName } from "../harness";
 import type { LlmClient, TokenUsage, TokenUsageSummary } from "../llm";
 
@@ -18,13 +18,33 @@ export interface RolloutMetrics {
   readonly tokenUsage: TokenUsageSummary;
 }
 
+export interface RolloutArtifactMetadata {
+  readonly chars: number;
+  readonly sha256: string;
+}
+
 export interface RolloutResult {
   readonly status: RolloutStatus;
   readonly submitted: boolean;
   readonly finalSummary: string | null;
   readonly artifacts: Readonly<Record<string, string>>;
+  readonly artifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>;
   readonly trajectory: string;
   readonly metrics: RolloutMetrics;
+}
+
+export const DEFAULT_ROLLOUT_MAX_DURATION_MS = 12 * 60 * 1000;
+
+export const DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS = 200_000;
+export const DEFAULT_MAX_INLINE_INPUT_FILE_CHARS = 128_000;
+export const DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS = 8_000;
+export const DEFAULT_MAX_SEPARATE_TURN_FILES = 3;
+
+export interface InlineInputOptions {
+  readonly maxTotalChars?: number;
+  readonly maxFileChars?: number;
+  readonly separateTurnMinChars?: number;
+  readonly maxSeparateTurnFiles?: number;
 }
 
 export interface RunRolloutParams {
@@ -35,12 +55,17 @@ export interface RunRolloutParams {
   readonly model: string;
   readonly compactionModel?: string;
   readonly maxToolTurns?: number;
+  readonly maxDurationMs?: number;
+  readonly now?: () => number;
   readonly temperature?: number;
+  readonly inlineInputOptions?: InlineInputOptions;
+  readonly systemInstructionOverride?: string;
+  readonly toolsOverride?: readonly FunctionDeclaration[];
 }
 
 export const SHORT_TERM_MEMORY_LIMITS = Object.freeze({
-  COMPACTION_TRIGGER_CHARS: 180_000,
-  PRESERVE_HEAD_CONTENTS: 1,
+  COMPACTION_TRIGGER_CHARS: 360_000,
+  PRESERVE_HEAD_CONTENTS: 3,
   PRESERVE_TAIL_TURNS: 2,
   COMPACTED_TOOL_OUTPUT_PREVIEW_CHARS: 1_200,
   COMPACTION_MIN_SAVINGS_CHARS: 30_000,

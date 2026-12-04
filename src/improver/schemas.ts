@@ -1,4 +1,4 @@
-import { type Schema, Type } from "@google/genai";
+import { type FunctionDeclaration, type Schema, Type } from "@google/genai";
 import { VALID_TOOL_NAMES } from "../harness";
 import {
   ATTRIBUTION_VERDICTS,
@@ -222,3 +222,34 @@ export const REFLECT_RESPONSE_SCHEMA: Schema = deepFreeze<Schema>({
     "libraryEntry",
   ],
 });
+
+export const IMPROVER_TOOL_NAMES = Object.freeze({
+  PROPOSE: "submit_propose_output",
+  COMPOSE: "submit_compose_output",
+  REFLECT: "submit_reflect_output",
+} as const);
+
+export type ImproverToolName = (typeof IMPROVER_TOOL_NAMES)[keyof typeof IMPROVER_TOOL_NAMES];
+
+export const IMPROVER_FUNCTION_DECLARATIONS: readonly FunctionDeclaration[] = deepFreeze<
+  readonly FunctionDeclaration[]
+>([
+  {
+    name: IMPROVER_TOOL_NAMES.PROPOSE,
+    description:
+      "Improver-only structured output tool for INV and DOM proposal roles. Submit the falsifiable hypothesis and candidate HarnessPatch.",
+    parameters: PROPOSE_RESPONSE_SCHEMA,
+  },
+  {
+    name: IMPROVER_TOOL_NAMES.COMPOSE,
+    description:
+      "Improver-only structured output tool for the Compose role. Submit the composition decision, observed behavioral reasoning, and optional synthesized HarnessPatch.",
+    parameters: COMPOSE_RESPONSE_SCHEMA,
+  },
+  {
+    name: IMPROVER_TOOL_NAMES.REFLECT,
+    description:
+      "Improver-only structured output tool for the Reflect role. Submit adoption verdict, causal attributions per changeId, and Domain Library curation decision.",
+    parameters: REFLECT_RESPONSE_SCHEMA,
+  },
+]);

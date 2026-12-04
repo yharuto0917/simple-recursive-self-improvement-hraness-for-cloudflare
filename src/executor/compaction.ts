@@ -1,5 +1,6 @@
 import { type Content, type FunctionCall, type Part, type Schema, Type } from "@google/genai";
 import { type LlmClient, LlmJsonParseError, type TokenUsage } from "../llm";
+import { SOLVER_CONTEXT_ACK_TEXT, SOLVER_SHARED_DOC_ACK_TEXT } from "./tools";
 import {
   type CompactionLimits,
   type CompactionSummarySource,
@@ -8,6 +9,8 @@ import {
   type CompactShortTermMemoryWithLlmResult,
   SHORT_TERM_MEMORY_LIMITS,
 } from "./types";
+
+const LEGACY_PRESERVE_HEAD_CONTENTS = 1;
 
 const COMPACTED_PREVIEW_HEAD_CHARS = 800;
 const COMPACTED_PREVIEW_TAIL_CHARS = 200;
@@ -537,6 +540,71 @@ type PhaseAPreparation =
       readonly minSavingsChars: number;
     };
 
+function extractPlainText(content: Content | undefined): string {
+  return (content?.parts ?? []).map((p) => (typeof p.text === "string" ? p.text : "")).join("");
+}
+
+function hasFunctionCall(content: Content | undefined): boolean {
+  return (content?.parts ?? []).some((p) => p.functionCall !== undefined);
+}
+
+function hasFunctionResponse(content: Content | undefined): boolean {
+  return (content?.parts ?? []).some((p) => p.functionResponse !== undefined);
+}
+
+function detectSolverPrefixLength(contents: readonly Content[]): number | null {
+  if (contents.length < SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS) {
+    return null;
+  }
+
+  let idx = 0;
+  while (idx + 2 < contents.length) {
+    const userContent = contents[idx];
+    const modelContent = contents[idx + 1];
+    const nextContent = contents[idx + 2];
+
+    if (
+      userContent?.role !== "user" ||
+      modelContent?.role !== "model" ||
+      nextContent?.role !== "user"
+    ) {
+      return null;
+    }
+    if (hasFunctionResponse(userContent) || hasFunctionCall(modelContent)) {
+      return null;
+    }
+
+    const modelText = extractPlainText(modelContent);
+    if (modelText === SOLVER_SHARED_DOC_ACK_TEXT) {
+      idx += 2;
+      continue;
+    }
+
+    if (hasFunctionResponse(nextContent)) {
+      return null;
+    }
+
+    const nextText = extractPlainText(nextContent);
+    if (modelText === SOLVER_CONTEXT_ACK_TEXT || nextText.includes("<harness_instructions>")) {
+      return idx + 3;
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+function resolvePreserveHeadContents(
+  contents: readonly Content[],
+  limits?: CompactionLimits,
+): number {
+  if (limits?.preserveHeadContents !== undefined) {
+    return limits.preserveHeadContents;
+  }
+  return detectSolverPrefixLength(contents) ?? LEGACY_PRESERVE_HEAD_CONTENTS;
+}
+
 function preparePhaseAOrNeedPhaseB(
   contents: readonly Content[],
   compactionCount: number,
@@ -544,8 +612,7 @@ function preparePhaseAOrNeedPhaseB(
 ): PhaseAPreparation {
   const triggerChars =
     limits?.compactionTriggerChars ?? SHORT_TERM_MEMORY_LIMITS.COMPACTION_TRIGGER_CHARS;
-  const preserveHeadContents =
-    limits?.preserveHeadContents ?? SHORT_TERM_MEMORY_LIMITS.PRESERVE_HEAD_CONTENTS;
+  const preserveHeadContents = resolvePreserveHeadContents(contents, limits);
   const preserveTailTurns =
     limits?.preserveTailTurns ?? SHORT_TERM_MEMORY_LIMITS.PRESERVE_TAIL_TURNS;
   const previewLimit =

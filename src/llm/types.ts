@@ -46,6 +46,7 @@ export interface LlmToolTurnResponse {
 export interface LlmJsonRequest {
   readonly model: string;
   readonly systemInstruction: string;
+  readonly sharedPrefix?: string;
   readonly prompt: string;
   readonly responseSchema: Schema;
   readonly temperature?: number;
@@ -79,6 +80,9 @@ export interface CreateGeminiLlmClientOptions {
   readonly retryOptions?: HttpRetryOptions;
   readonly fetch?: HttpOptions["fetch"];
 }
+
+export const SHARED_PREFIX_ACK_TEXT =
+  "Understood. I have reviewed the shared run context and am ready for the role-specific instructions.";
 
 export const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
 

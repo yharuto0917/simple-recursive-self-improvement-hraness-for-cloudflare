@@ -4,12 +4,14 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     passWithNoTests: true,
+    // Workers integration tests share a single HARNESS_WORKFLOW introspection session and globalThis.fetch spy.
+    fileParallelism: false,
     projects: [
       {
         test: {
           name: "unit",
           environment: "node",
-          include: ["tests/harness.test.ts", "tests/loop.test.ts"],
+          include: ["tests/harness.test.ts", "tests/loop.test.ts", "tests/workflow-logic.test.ts"],
         },
       },
       {
@@ -27,7 +29,7 @@ export default defineConfig({
         ],
         test: {
           name: "workers",
-          include: ["tests/workers-integration.test.ts"],
+          include: ["tests/workers-integration.test.ts", "tests/workers-workflow-e2e.test.ts"],
         },
       },
     ],

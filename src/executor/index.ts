@@ -9,12 +9,14 @@ import { type LlmToolTurnRequest, summarizeTokenUsages, type TokenUsage } from "
 import { compactShortTermMemoryWithLlm } from "./compaction";
 import {
   buildArtifactsRecord,
-  buildInitialUserContent,
+  buildHarnessInstructionsContent,
+  buildSharedInputPrefixContents,
   compareStrings,
   createFunctionResponsePart,
   createVirtualWorkspace,
   EXECUTOR_FUNCTION_DECLARATIONS,
   executeStandardTool,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
 } from "./tools";
 import {
   buildFinishNudgeText,
@@ -35,7 +37,18 @@ import {
 } from "./types";
 
 export { compactShortTermMemoryIfNeeded, compactShortTermMemoryWithLlm } from "./compaction";
-export { EXECUTOR_FUNCTION_DECLARATIONS } from "./tools";
+export {
+  buildHarnessInstructionsContent,
+  buildInitialUserContent,
+  buildSharedInputPrefixContents,
+  EXECUTOR_FUNCTION_DECLARATIONS,
+  escapeInstructionBoundaryTags,
+  SOLVER_CONTEXT_ACK_CONTENT,
+  SOLVER_CONTEXT_ACK_TEXT,
+  SOLVER_SHARED_DOC_ACK_CONTENT,
+  SOLVER_SHARED_DOC_ACK_TEXT,
+  STATIC_SOLVER_SYSTEM_INSTRUCTION,
+} from "./tools";
 export type {
   CompactionLimits,
   CompactionPhase,
@@ -43,22 +56,48 @@ export type {
   CompactShortTermMemoryResult,
   CompactShortTermMemoryWithLlmParams,
   CompactShortTermMemoryWithLlmResult,
+  InlineInputOptions,
+  InputEntry,
+  RolloutArtifactMetadata,
   RolloutMetrics,
   RolloutResult,
   RolloutStatus,
   RunRolloutParams,
 } from "./types";
-export { EXECUTOR_LIMITS, SHORT_TERM_MEMORY_LIMITS } from "./types";
+export {
+  DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
+  DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
+  DEFAULT_MAX_SEPARATE_TURN_FILES,
+  DEFAULT_ROLLOUT_MAX_DURATION_MS,
+  DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS,
+  EXECUTOR_LIMITS,
+  SHORT_TERM_MEMORY_LIMITS,
+} from "./types";
 
 const ALREADY_SUBMITTED_ERROR = "Deliverable already submitted";
+const BATCH_TOOL_ERROR_SUBMIT_REJECTED =
+  "Cannot submit deliverable in the same turn after a failed tool call; fix the error first.";
 const HOOK_BLOCK_LIMIT_EXCEEDED_LOG = `[HOOK BLOCK] Maximum beforeFinish block limit (${EXECUTOR_LIMITS.MAX_FINISH_HOOK_BLOCKS}) reached; terminating rollout.`;
 
 export async function runRollout(params: RunRolloutParams): Promise<RolloutResult> {
   const maxToolTurns = params.maxToolTurns ?? RUNTIME_CONFIG_LIMITS.DEFAULT_MAX_TOOL_TURNS;
+  const now = params.now ?? Date.now;
+  const maxDurationMs =
+    params.maxDurationMs !== undefined && Number.isFinite(params.maxDurationMs)
+      ? Math.max(0, params.maxDurationMs)
+      : undefined;
+  const startedAt = maxDurationMs !== undefined ? now() : 0;
   const workspace = createVirtualWorkspace(params.inputs, params.harness.skills);
 
-  const initialUserContent = buildInitialUserContent(params.task, workspace.sortedInputEntries);
-  let contents: readonly Content[] = [initialUserContent];
+  const sharedPrefixContents = buildSharedInputPrefixContents(
+    params.task,
+    workspace.sortedInputEntries,
+    params.inlineInputOptions,
+  );
+  const harnessInstructionsContent = buildHarnessInstructionsContent(params.harness);
+  const initialContents: readonly Content[] = [...sharedPrefixContents, harnessInstructionsContent];
+  const initialPrefixLength = initialContents.length;
+  let contents: readonly Content[] = initialContents;
 
   const succeededTools = new Set<ToolName>();
   const trajectoryEvents: TrajectoryEvent[] = [];
@@ -90,12 +129,36 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
     },
   });
 
+  const hasExceededDurationBudget = (): number | null => {
+    if (maxDurationMs === undefined) {
+      return null;
+    }
+    const elapsedMs = Math.max(0, now() - startedAt);
+    return elapsedMs >= maxDurationMs ? elapsedMs : null;
+  };
+
+  const finishWithDurationBudgetExceeded = (elapsedMs: number): RolloutResult => {
+    trajectoryEvents.push({
+      kind: "observation_error",
+      text: `[ROLLOUT BUDGET] Soft duration limit reached (${elapsedMs}ms >= ${maxDurationMs}ms after ${turns} turn(s)); terminating rollout gracefully.`,
+    });
+    return buildResult("max_turns_exceeded");
+  };
+
   while (turns < maxToolTurns) {
+    const elapsedBeforeTurn = hasExceededDurationBudget();
+    if (elapsedBeforeTurn !== null) {
+      return finishWithDurationBudgetExceeded(elapsedBeforeTurn);
+    }
+
     const compacted = await compactShortTermMemoryWithLlm({
       contents,
       compactionCount,
       llm: params.llm,
       model: params.compactionModel ?? params.model,
+      limits: {
+        preserveHeadContents: initialPrefixLength,
+      },
     });
     if (compacted.llmUsage !== undefined) {
       tokenUsages.push(compacted.llmUsage);
@@ -105,11 +168,18 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
       compactionCount = compacted.compactionCount;
     }
 
+    if (compacted.llmUsage !== undefined) {
+      const elapsedAfterCompaction = hasExceededDurationBudget();
+      if (elapsedAfterCompaction !== null) {
+        return finishWithDurationBudgetExceeded(elapsedAfterCompaction);
+      }
+    }
+
     const request: LlmToolTurnRequest = {
       model: params.model,
-      systemInstruction: params.harness.system,
+      systemInstruction: params.systemInstructionOverride ?? STATIC_SOLVER_SYSTEM_INSTRUCTION,
       contents: [...contents],
-      functionDeclarations: EXECUTOR_FUNCTION_DECLARATIONS,
+      functionDeclarations: params.toolsOverride ?? EXECUTOR_FUNCTION_DECLARATIONS,
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
     };
 
@@ -140,6 +210,7 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
     }
 
     const functionResponseParts: Part[] = [];
+    let batchHadToolError = false;
 
     for (const call of response.functionCalls) {
       const callName = call.name ?? "unknown";
@@ -156,6 +227,25 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
       }
 
       if (callName === "submit_deliverable") {
+        if (batchHadToolError) {
+          toolErrors += 1;
+          const hints = evaluateAfterToolHooks(
+            params.harness.hooks,
+            callName,
+            BATCH_TOOL_ERROR_SUBMIT_REJECTED,
+            EXECUTOR_LIMITS.AFTER_TOOL_ERROR_SAMPLE_CHARS,
+          );
+          trajectoryEvents.push(
+            formatObservationErrorEvent(callName, BATCH_TOOL_ERROR_SUBMIT_REJECTED, hints),
+          );
+          const payload: Record<string, unknown> =
+            hints.length > 0
+              ? { error: BATCH_TOOL_ERROR_SUBMIT_REJECTED, hints: [...hints] }
+              : { error: BATCH_TOOL_ERROR_SUBMIT_REJECTED };
+          functionResponseParts.push(createFunctionResponsePart(call, callName, payload));
+          continue;
+        }
+
         const rawSummary = call.args?.summary;
         if (typeof rawSummary !== "string" || rawSummary.trim().length === 0) {
           const errorMessage = "summary must be non-empty";
@@ -223,6 +313,7 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
           createFunctionResponsePart(call, callName, { output: outcome.output }),
         );
       } else {
+        batchHadToolError = true;
         toolErrors += 1;
         const hints = evaluateAfterToolHooks(
           params.harness.hooks,

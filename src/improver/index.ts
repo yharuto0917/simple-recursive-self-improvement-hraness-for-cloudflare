@@ -1,3 +1,5 @@
+import type { Content } from "@google/genai";
+import { escapeInstructionBoundaryTags } from "../executor";
 import {
   applyPatchAndValidate,
   diffHarnesses,
@@ -11,22 +13,26 @@ import {
   LlmJsonParseError,
   type LlmJsonRequest,
   type LlmJsonResponse,
+  type LlmToolTurnRequest,
+  type LlmToolTurnResponse,
   summarizeTokenUsages,
   type TokenUsage,
   type TokenUsageSummary,
 } from "../llm";
 import {
-  buildComposePrompt,
-  buildDomPrompt,
-  buildInvPrompt,
-  buildReflectPrompt,
+  buildComposeRolePrompt,
+  buildProposeRolePrompt,
+  buildReflectRolePrompt,
   buildValidationRetryPrompt,
+  IMPROVER_SHARED_CONTEXT_ACK_TEXT,
   SHARED_IMPROVER_SYSTEM_INSTRUCTION,
 } from "../prompts";
 import { evaluateReflectGuards } from "./guards";
 import { parseComposeOutput, parseProposeOutput, parseReflectOutput } from "./parsers";
 import {
   COMPOSE_RESPONSE_SCHEMA,
+  IMPROVER_TOOL_NAMES,
+  type ImproverToolName,
   PROPOSE_RESPONSE_SCHEMA,
   REFLECT_RESPONSE_SCHEMA,
 } from "./schemas";
@@ -40,12 +46,16 @@ import {
   type ProposeResult,
   type ReflectEvaluation,
   type ReflectOnRolloutParams,
+  type UnifiedImproverPoolConfig,
 } from "./types";
 
 export { evaluateReflectGuards } from "./guards";
 export { parseComposeOutput, parseProposeOutput, parseReflectOutput } from "./parsers";
+export type { ImproverToolName } from "./schemas";
 export {
   COMPOSE_RESPONSE_SCHEMA,
+  IMPROVER_FUNCTION_DECLARATIONS,
+  IMPROVER_TOOL_NAMES,
   PROPOSE_RESPONSE_SCHEMA,
   REFLECT_RESPONSE_SCHEMA,
 } from "./schemas";
@@ -70,11 +80,17 @@ export type {
   ReflectOnRolloutParams,
   ReflectOutput,
   RunDecision,
+  UnifiedImproverPoolConfig,
 } from "./types";
 export { LIBRARY_ENTRY_LIMITS, MAX_GENERATION_ATTEMPTS } from "./types";
 
+const JSON_CODE_FENCE_REGEX = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
+const SKIPPED_COMPOSE_REASONING =
+  "Skipped compose LLM call because neither INV nor DOM proposed any harness changes.";
+
 function buildJsonRequest(params: {
   readonly model: string;
+  readonly sharedPrefix: string;
   readonly prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
   readonly temperature?: number;
@@ -82,6 +98,7 @@ function buildJsonRequest(params: {
   return {
     model: params.model,
     systemInstruction: SHARED_IMPROVER_SYSTEM_INSTRUCTION,
+    sharedPrefix: params.sharedPrefix,
     prompt: params.prompt,
     responseSchema: params.responseSchema,
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -143,6 +160,7 @@ type RetryGenerationOutcome<T> =
 async function runValidatedJsonGeneration<T>(params: {
   readonly llm: LlmClient;
   readonly model: string;
+  readonly sharedPrefix: string;
   readonly attempt1Prompt: string;
   readonly responseSchema: LlmJsonRequest["responseSchema"];
   readonly temperature?: number;
@@ -158,6 +176,7 @@ async function runValidatedJsonGeneration<T>(params: {
       params.llm,
       buildJsonRequest({
         model: params.model,
+        sharedPrefix: params.sharedPrefix,
         prompt: currentPrompt,
         responseSchema: params.responseSchema,
         ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -199,6 +218,266 @@ async function runValidatedJsonGeneration<T>(params: {
   };
 }
 
+type UnifiedToolExtractionOutcome =
+  | {
+      readonly ok: true;
+      readonly parsed: unknown;
+      readonly rawText: string;
+    }
+  | {
+      readonly ok: false;
+      readonly issues: readonly HarnessValidationIssue[];
+      readonly rawText: string;
+    };
+
+function buildImproverContextContent(sharedPrefix: string): Content {
+  const safeSharedPrefix = escapeInstructionBoundaryTags(sharedPrefix);
+  return {
+    role: "user",
+    parts: [
+      {
+        text: `<improver_context>\n${SHARED_IMPROVER_SYSTEM_INSTRUCTION}\n\n${safeSharedPrefix}\n</improver_context>`,
+      },
+    ],
+  };
+}
+
+function tryParseFallbackJsonText(
+  rawText: string,
+): { readonly ok: true; readonly parsed: unknown } | { readonly ok: false } {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return { ok: false };
+  }
+  try {
+    return { ok: true, parsed: JSON.parse(trimmed) };
+  } catch {
+    const fenceMatch = JSON_CODE_FENCE_REGEX.exec(trimmed);
+    if (fenceMatch !== null && fenceMatch[1] !== undefined) {
+      try {
+        return { ok: true, parsed: JSON.parse(fenceMatch[1]) };
+      } catch {
+        return { ok: false };
+      }
+    }
+    return { ok: false };
+  }
+}
+
+function extractUnifiedToolPayload(
+  response: LlmToolTurnResponse,
+  expectedToolName: ImproverToolName,
+): UnifiedToolExtractionOutcome {
+  const matchingCall = response.functionCalls.find((call) => call.name === expectedToolName);
+  if (matchingCall !== undefined) {
+    if (matchingCall.args === undefined || matchingCall.args === null) {
+      return {
+        ok: false,
+        issues: [
+          {
+            code: "INVALID_PATCH_OP",
+            path: "response",
+            message: `Tool call "${expectedToolName}" returned empty or missing arguments. Call "${expectedToolName}" with a complete structured JSON object.`,
+          },
+        ],
+        rawText: JSON.stringify(matchingCall),
+      };
+    }
+
+    let rawJson: string;
+    let parsed: unknown;
+    try {
+      rawJson = JSON.stringify(matchingCall.args);
+      parsed = JSON.parse(rawJson);
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        issues: [
+          {
+            code: "INVALID_PATCH_OP",
+            path: "response",
+            message: `Failed to serialize/parse "${expectedToolName}" tool arguments: ${detail}`,
+          },
+        ],
+        rawText: "",
+      };
+    }
+
+    return {
+      ok: true,
+      parsed,
+      rawText: rawJson,
+    };
+  }
+
+  if (response.functionCalls.length > 0) {
+    const calledNames = response.functionCalls.map((call) => call.name ?? "unknown");
+    const rawCalls = JSON.stringify(
+      response.functionCalls.map((call) => ({
+        name: call.name ?? "unknown",
+        args: call.args ?? null,
+      })),
+    );
+    return {
+      ok: false,
+      issues: [
+        {
+          code: "INVALID_PATCH_OP",
+          path: "response",
+          message: `Model called unexpected tool(s) [${calledNames.join(", ")}] instead of "${expectedToolName}". You must call "${expectedToolName}" exactly once and must not call any other tool.`,
+        },
+      ],
+      rawText: rawCalls,
+    };
+  }
+
+  const trimmedText = response.text.trim();
+  if (trimmedText.length > 0) {
+    const fallbackJson = tryParseFallbackJsonText(trimmedText);
+    if (fallbackJson.ok) {
+      return {
+        ok: true,
+        parsed: fallbackJson.parsed,
+        rawText: trimmedText,
+      };
+    }
+    return {
+      ok: false,
+      issues: [
+        {
+          code: "INVALID_PATCH_OP",
+          path: "response",
+          message: `Model replied with plain text instead of calling "${expectedToolName}". You must call "${expectedToolName}" exactly once with your complete structured output.`,
+        },
+      ],
+      rawText: trimmedText,
+    };
+  }
+
+  return {
+    ok: false,
+    issues: [
+      {
+        code: "INVALID_PATCH_OP",
+        path: "response",
+        message: `Model did not call "${expectedToolName}" and returned empty text. You must call "${expectedToolName}" exactly once with your complete structured output.`,
+      },
+    ],
+    rawText: "",
+  };
+}
+
+async function runValidatedUnifiedToolGeneration<T>(params: {
+  readonly llm: LlmClient;
+  readonly model: string;
+  readonly sharedPrefix: string;
+  readonly attempt1Prompt: string;
+  readonly expectedToolName: ImproverToolName;
+  readonly unifiedPool: UnifiedImproverPoolConfig;
+  readonly temperature?: number;
+  readonly validate: (parsed: unknown) => ParseOutputResult<T>;
+}): Promise<RetryGenerationOutcome<T>> {
+  const usages: TokenUsage[] = [];
+  const improverContextContent = buildImproverContextContent(params.sharedPrefix);
+  const improverAckContent: Content = {
+    role: "model",
+    parts: [{ text: IMPROVER_SHARED_CONTEXT_ACK_TEXT }],
+  };
+  const attempt1DeltaPrompt = `${params.attempt1Prompt}\n\nCall \`${params.expectedToolName}\` exactly once with your complete structured output. Do not call any other tool.`;
+
+  let currentDeltaPrompt = attempt1DeltaPrompt;
+  let lastIssues: readonly HarnessValidationIssue[] = [];
+  let lastRawText = "";
+
+  for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
+    const request: LlmToolTurnRequest = {
+      model: params.model,
+      systemInstruction: params.unifiedPool.systemInstruction,
+      contents: [
+        ...params.unifiedPool.inputPrefixContents,
+        improverContextContent,
+        improverAckContent,
+        { role: "user", parts: [{ text: escapeInstructionBoundaryTags(currentDeltaPrompt) }] },
+      ],
+      functionDeclarations: params.unifiedPool.tools,
+      ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+    };
+
+    const response = await params.llm.generateToolTurn(request);
+    usages.push(response.usage);
+
+    const extracted = extractUnifiedToolPayload(response, params.expectedToolName);
+    if (!extracted.ok) {
+      lastIssues = extracted.issues;
+      lastRawText = extracted.rawText;
+    } else {
+      lastRawText = extracted.rawText;
+      const validated = params.validate(extracted.parsed);
+      if (validated.ok) {
+        return {
+          ok: true,
+          value: validated.value,
+          attempts: attempt,
+          tokenUsage: summarizeTokenUsages(usages),
+        };
+      }
+      lastIssues = validated.issues;
+    }
+
+    if (attempt < MAX_GENERATION_ATTEMPTS) {
+      currentDeltaPrompt = buildValidationRetryPrompt(
+        attempt1DeltaPrompt,
+        lastIssues,
+        lastRawText.length > 0 ? lastRawText : undefined,
+        params.expectedToolName,
+      );
+    }
+  }
+
+  return {
+    ok: false,
+    attempts: MAX_GENERATION_ATTEMPTS,
+    lastIssues,
+    tokenUsage: summarizeTokenUsages(usages),
+  };
+}
+
+async function runValidatedImproverGeneration<T>(params: {
+  readonly llm: LlmClient;
+  readonly model: string;
+  readonly sharedPrefix: string;
+  readonly attempt1Prompt: string;
+  readonly responseSchema: LlmJsonRequest["responseSchema"];
+  readonly expectedToolName: ImproverToolName;
+  readonly unifiedPool?: UnifiedImproverPoolConfig;
+  readonly temperature?: number;
+  readonly validate: (parsed: unknown) => ParseOutputResult<T>;
+}): Promise<RetryGenerationOutcome<T>> {
+  if (params.unifiedPool !== undefined) {
+    return runValidatedUnifiedToolGeneration({
+      llm: params.llm,
+      model: params.model,
+      sharedPrefix: params.sharedPrefix,
+      attempt1Prompt: params.attempt1Prompt,
+      expectedToolName: params.expectedToolName,
+      unifiedPool: params.unifiedPool,
+      ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+      validate: params.validate,
+    });
+  }
+
+  return runValidatedJsonGeneration({
+    llm: params.llm,
+    model: params.model,
+    sharedPrefix: params.sharedPrefix,
+    attempt1Prompt: params.attempt1Prompt,
+    responseSchema: params.responseSchema,
+    ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+    validate: params.validate,
+  });
+}
+
 interface ValidatedProposal {
   readonly hypothesis: string;
   readonly harness: HarnessTree;
@@ -206,16 +485,16 @@ interface ValidatedProposal {
 }
 
 export async function proposeHarness(params: ProposeHarnessParams): Promise<ProposeResult> {
-  const attempt1Prompt =
-    params.role === "INV"
-      ? buildInvPrompt(params.sharedPrefix)
-      : buildDomPrompt(params.sharedPrefix);
+  const attempt1Prompt = buildProposeRolePrompt(params.role);
 
-  const outcome = await runValidatedJsonGeneration<ValidatedProposal>({
+  const outcome = await runValidatedImproverGeneration<ValidatedProposal>({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: PROPOSE_RESPONSE_SCHEMA,
+    expectedToolName: IMPROVER_TOOL_NAMES.PROPOSE,
+    ...(params.unifiedPool !== undefined ? { unifiedPool: params.unifiedPool } : {}),
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
     validate(parsed) {
       const parsedResult = parseProposeOutput(parsed);
@@ -271,23 +550,26 @@ interface ValidatedComposeSelection {
   readonly diff: HarnessDiff;
 }
 
+export function createSkippedComposeResult(baseHarness: HarnessTree): ComposeResult {
+  return {
+    decision: "KEEP_BASE",
+    reasoning: SKIPPED_COMPOSE_REASONING,
+    candidateHarness: baseHarness,
+    diff: diffHarnesses(baseHarness, baseHarness),
+    skippedLlm: true,
+    attempts: 0,
+    fallbackUsed: false,
+    validationIssues: [],
+    tokenUsage: createEmptyTokenUsageSummary(),
+  };
+}
+
 export async function composeHarness(params: ComposeHarnessParams): Promise<ComposeResult> {
   if (!params.invResult.diff.hasChanges && !params.domResult.diff.hasChanges) {
-    return {
-      decision: "KEEP_BASE",
-      reasoning:
-        "Skipped compose LLM call because neither INV nor DOM proposed any harness changes.",
-      candidateHarness: params.baseHarness,
-      diff: diffHarnesses(params.baseHarness, params.baseHarness),
-      skippedLlm: true,
-      attempts: 0,
-      fallbackUsed: false,
-      validationIssues: [],
-      tokenUsage: createEmptyTokenUsageSummary(),
-    };
+    return createSkippedComposeResult(params.baseHarness);
   }
 
-  const attempt1Prompt = buildComposePrompt(params.sharedPrefix, {
+  const attempt1Prompt = buildComposeRolePrompt({
     invHypothesis: params.invResult.hypothesis,
     invHarness: params.invResult.harness,
     invDiff: params.invResult.diff,
@@ -298,13 +580,24 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
     domDiff: params.domResult.diff,
     domRollout: params.domRollout,
     domFallbackUsed: params.domResult.fallbackUsed,
+    ...(params.baseRollout !== undefined
+      ? {
+          baselineArtifacts: params.baseRollout.artifacts,
+          ...(params.baseRollout.artifactMetadata !== undefined
+            ? { baselineArtifactMetadata: params.baseRollout.artifactMetadata }
+            : {}),
+        }
+      : {}),
   });
 
-  const outcome = await runValidatedJsonGeneration<ValidatedComposeSelection>({
+  const outcome = await runValidatedImproverGeneration<ValidatedComposeSelection>({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: COMPOSE_RESPONSE_SCHEMA,
+    expectedToolName: IMPROVER_TOOL_NAMES.COMPOSE,
+    ...(params.unifiedPool !== undefined ? { unifiedPool: params.unifiedPool } : {}),
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
     validate(parsed) {
       const parsedResult = parseComposeOutput(parsed);
@@ -409,19 +702,26 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
 }
 
 export async function reflectOnRollout(params: ReflectOnRolloutParams): Promise<ReflectEvaluation> {
-  const attempt1Prompt = buildReflectPrompt(params.sharedPrefix, {
+  const attempt1Prompt = buildReflectRolePrompt({
     composeDecision: params.composeResult.decision,
     composeReasoning: params.composeResult.reasoning,
     candidateHarness: params.composeResult.candidateHarness,
     candidateDiff: params.composeResult.diff,
     finalRollout: params.finalRollout,
+    baselineArtifacts: params.baseRollout.artifacts,
+    ...(params.baseRollout.artifactMetadata !== undefined
+      ? { baselineArtifactMetadata: params.baseRollout.artifactMetadata }
+      : {}),
   });
 
-  const outcome = await runValidatedJsonGeneration({
+  const outcome = await runValidatedImproverGeneration({
     llm: params.llm,
     model: params.model,
+    sharedPrefix: params.sharedPrefix,
     attempt1Prompt,
     responseSchema: REFLECT_RESPONSE_SCHEMA,
+    expectedToolName: IMPROVER_TOOL_NAMES.REFLECT,
+    ...(params.unifiedPool !== undefined ? { unifiedPool: params.unifiedPool } : {}),
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
     validate: parseReflectOutput,
   });
