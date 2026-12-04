@@ -22,6 +22,11 @@ import {
 } from "./types";
 
 export { diffHarnesses } from "./diff";
+export {
+  type BeforeFinishViolation,
+  evaluateAfterToolHooks,
+  evaluateBeforeFinishHooks,
+} from "./hooks";
 export { validateSafeRegex } from "./safe-regex";
 export type {
   AfterToolHook,
