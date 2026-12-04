@@ -1,4 +1,4 @@
-import type { RolloutResult } from "./executor";
+import type { RolloutArtifactMetadata, RolloutResult } from "./executor";
 import {
   type DeclarativeHook,
   HARNESS_LIMITS,
@@ -31,6 +31,7 @@ export interface SharedRunContextInput {
   readonly baseHarness: HarnessTree;
   readonly task: string;
   readonly inputs?: Readonly<Record<string, string>>;
+  readonly inputFileLengths?: Readonly<Record<string, number>>;
   readonly library: readonly LibraryEntry[];
   readonly baseRollout: RolloutResult;
 }
@@ -47,6 +48,7 @@ export interface ProbeComparisonInput {
   readonly domRollout: RolloutResult;
   readonly domFallbackUsed: boolean;
   readonly baselineArtifacts?: Readonly<Record<string, string>>;
+  readonly baselineArtifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>;
 }
 
 export interface ReflectSuffixInput {
@@ -56,7 +58,12 @@ export interface ReflectSuffixInput {
   readonly candidateDiff: HarnessDiff;
   readonly finalRollout: RolloutResult;
   readonly baselineArtifacts?: Readonly<Record<string, string>>;
+  readonly baselineArtifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>;
 }
+
+export type ArtifactsBaseline =
+  | Readonly<Record<string, string>>
+  | Pick<RolloutResult, "artifacts" | "artifactMetadata">;
 
 export const PROMPT_LIMITS = Object.freeze({
   MAX_LIBRARY_ENTRIES: 10,
@@ -69,8 +76,19 @@ export const PROMPT_LIMITS = Object.freeze({
   MAX_ARTIFACTS_SECTION_CHARS: 8_000,
 } as const);
 
-const TRUNCATION_SUFFIX = "...[truncated]";
-const TRAJECTORY_TRUNCATION_MARKER = "\n...[trajectory truncated]...\n";
+export const TRUNCATION_SUFFIX = "...[truncated]";
+export const TRAJECTORY_TRUNCATION_MARKER = "\n...[trajectory truncated]...\n";
+const TEXT_ENCODER = new TextEncoder();
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
 const UNTRUSTED_CLOSING_TAG_REGEX = /<\/untrusted_data\s*>/gi;
 const UNSAFE_KIND_CHAR_REGEX = /[^A-Za-z0-9._:-]/g;
 
@@ -242,7 +260,128 @@ function sanitizeUntrustedKind(kind: string): string {
   return sanitized.length > 0 ? sanitized : "data";
 }
 
-function truncateHead(text: string, maxChars: number): string {
+function rotr32(value: number, bits: number): number {
+  return (value >>> bits) | (value << (32 - bits));
+}
+
+export function computeSha256Hex(text: string): string {
+  const bytes = TEXT_ENCODER.encode(text);
+  const byteLength = bytes.length;
+  const paddedLength = Math.ceil((byteLength + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLength);
+  padded.set(bytes);
+  padded[byteLength] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  const highBits = Math.floor(byteLength / 0x20000000);
+  const lowBits = (byteLength << 3) >>> 0;
+  view.setUint32(paddedLength - 8, highBits, false);
+  view.setUint32(paddedLength - 4, lowBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15] ?? 0;
+      const w2 = w[i - 2] ?? 0;
+      const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
+      const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
+      w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) >>> 0;
+      const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+function isValidArtifactMetadata(
+  value: RolloutArtifactMetadata | undefined,
+): value is RolloutArtifactMetadata {
+  return (
+    value !== undefined &&
+    Number.isInteger(value.chars) &&
+    value.chars >= 0 &&
+    typeof value.sha256 === "string" &&
+    value.sha256.length > 0
+  );
+}
+
+export function buildArtifactMetadata(
+  artifacts: Readonly<Record<string, string>>,
+  existingMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>,
+): Record<string, RolloutArtifactMetadata> {
+  const metadata: Record<string, RolloutArtifactMetadata> = {};
+  const names = Object.keys(artifacts).sort(compareStrings);
+  for (const name of names) {
+    const content = getOwnValue(artifacts, name);
+    if (content === undefined) {
+      continue;
+    }
+    const existing =
+      existingMetadata !== undefined ? getOwnValue(existingMetadata, name) : undefined;
+    const entry: RolloutArtifactMetadata = isValidArtifactMetadata(existing)
+      ? { chars: existing.chars, sha256: existing.sha256 }
+      : { chars: content.length, sha256: computeSha256Hex(content) };
+    Object.defineProperty(metadata, name, {
+      value: entry,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return metadata;
+}
+
+export function truncateHead(text: string, maxChars: number): string {
   if (maxChars <= 0) {
     return "";
   }
@@ -255,7 +394,7 @@ function truncateHead(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
 }
 
-function truncateTrajectory(trajectory: string, maxChars: number): string {
+export function truncateTrajectory(trajectory: string, maxChars: number): string {
   if (trajectory.length <= maxChars) {
     return trajectory;
   }
@@ -374,7 +513,30 @@ function formatHarnessSection(version: number, harness: HarnessTree): string {
   return lines.join("\n");
 }
 
-function formatInputFileMetadata(inputs: Readonly<Record<string, string>> | undefined): string {
+export function formatInputFileMetadata(
+  inputs: Readonly<Record<string, string>> | undefined,
+  inputFileLengths?: Readonly<Record<string, number>>,
+): string {
+  if (inputFileLengths !== undefined) {
+    const filenames = Object.keys(inputFileLengths).sort(compareStrings);
+    if (filenames.length === 0) {
+      return "(none)";
+    }
+    const lines: string[] = [];
+    for (const name of filenames) {
+      const rawLength = getOwnValue(inputFileLengths, name);
+      if (rawLength === undefined) {
+        continue;
+      }
+      const safeLength =
+        typeof rawLength === "number" && Number.isFinite(rawLength) && rawLength > 0
+          ? Math.floor(rawLength)
+          : 0;
+      lines.push(`- ${name} (${safeLength} chars)`);
+    }
+    return lines.length > 0 ? lines.join("\n") : "(none)";
+  }
+
   if (inputs === undefined) {
     return "(none)";
   }
@@ -478,10 +640,74 @@ function deduplicateSubmitSummaryInTrajectory(
     .join("\n");
 }
 
+function isRolloutArtifactsBaseline(
+  value: ArtifactsBaseline,
+): value is Pick<RolloutResult, "artifacts" | "artifactMetadata"> {
+  if (!Object.hasOwn(value, "artifacts")) {
+    return false;
+  }
+  const candidate = (value as { readonly artifacts?: unknown }).artifacts;
+  return isPlainObject(candidate);
+}
+
+function isIdenticalArtifact(
+  name: string,
+  content: string,
+  rolloutMetadataMap: Readonly<Record<string, RolloutArtifactMetadata>> | undefined,
+  baselineArtifacts: Readonly<Record<string, string>> | undefined,
+  baselineMetadataMap: Readonly<Record<string, RolloutArtifactMetadata>> | undefined,
+): boolean {
+  if (baselineArtifacts === undefined && baselineMetadataMap === undefined) {
+    return false;
+  }
+
+  const baselineContent =
+    baselineArtifacts !== undefined ? getOwnValue(baselineArtifacts, name) : undefined;
+  if (baselineArtifacts !== undefined && baselineContent === undefined) {
+    return false;
+  }
+
+  const rolloutHasMetadata = rolloutMetadataMap !== undefined;
+  const baselineHasMetadata = baselineMetadataMap !== undefined;
+
+  if (!rolloutHasMetadata && !baselineHasMetadata) {
+    return baselineContent !== undefined && baselineContent === content;
+  }
+
+  const rolloutMeta: RolloutArtifactMetadata | undefined = rolloutHasMetadata
+    ? getOwnValue(rolloutMetadataMap, name)
+    : { chars: content.length, sha256: computeSha256Hex(content) };
+
+  const baselineMeta: RolloutArtifactMetadata | undefined = baselineHasMetadata
+    ? getOwnValue(baselineMetadataMap, name)
+    : baselineContent !== undefined
+      ? { chars: baselineContent.length, sha256: computeSha256Hex(baselineContent) }
+      : undefined;
+
+  if (!isValidArtifactMetadata(rolloutMeta) || !isValidArtifactMetadata(baselineMeta)) {
+    return false;
+  }
+
+  return rolloutMeta.chars === baselineMeta.chars && rolloutMeta.sha256 === baselineMeta.sha256;
+}
+
 export function formatArtifactsSummary(
   rollout: RolloutResult,
-  baselineArtifacts?: Readonly<Record<string, string>>,
+  baseline?: ArtifactsBaseline,
+  baselineArtifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>,
 ): string {
+  let baselineArtifacts: Readonly<Record<string, string>> | undefined;
+  let resolvedBaselineMetadata: Readonly<Record<string, RolloutArtifactMetadata>> | undefined =
+    baselineArtifactMetadata;
+  if (baseline !== undefined) {
+    if (isRolloutArtifactsBaseline(baseline)) {
+      baselineArtifacts = baseline.artifacts;
+      resolvedBaselineMetadata = baselineArtifactMetadata ?? baseline.artifactMetadata;
+    } else {
+      baselineArtifacts = baseline;
+    }
+  }
+
   const summaryText =
     rollout.finalSummary !== null
       ? truncateHead(rollout.finalSummary, PROMPT_LIMITS.MAX_ARTIFACT_PREVIEW_CHARS)
@@ -502,13 +728,35 @@ export function formatArtifactsSummary(
     if (content === undefined) {
       continue;
     }
-    const baselineContent =
-      baselineArtifacts !== undefined ? getOwnValue(baselineArtifacts, name) : undefined;
-    const body =
-      baselineContent !== undefined && baselineContent === content
-        ? IDENTICAL_TO_BASE_ARTIFACT_NOTE
-        : truncateHead(content, PROMPT_LIMITS.MAX_ARTIFACT_PREVIEW_CHARS);
-    const block = `\n\n--- ${name} (${content.length} chars) ---\n${body}`;
+    const rolloutMeta =
+      rollout.artifactMetadata !== undefined
+        ? getOwnValue(rollout.artifactMetadata, name)
+        : undefined;
+    const validRolloutMeta = isValidArtifactMetadata(rolloutMeta) ? rolloutMeta : undefined;
+    const displayedChars = validRolloutMeta !== undefined ? validRolloutMeta.chars : content.length;
+
+    let body: string;
+    if (
+      isIdenticalArtifact(
+        name,
+        content,
+        rollout.artifactMetadata,
+        baselineArtifacts,
+        resolvedBaselineMetadata,
+      )
+    ) {
+      body = IDENTICAL_TO_BASE_ARTIFACT_NOTE;
+    } else if (
+      validRolloutMeta !== undefined &&
+      validRolloutMeta.chars > 0 &&
+      content.length === 0
+    ) {
+      body = `(preview omitted due to workflow state budget; ${validRolloutMeta.chars} chars)`;
+    } else {
+      body = truncateHead(content, PROMPT_LIMITS.MAX_ARTIFACT_PREVIEW_CHARS);
+    }
+
+    const block = `\n\n--- ${name} (${displayedChars} chars) ---\n${body}`;
     if (combined.length + block.length <= PROMPT_LIMITS.MAX_ARTIFACTS_SECTION_CHARS) {
       combined += block;
     } else {
@@ -546,6 +794,7 @@ function formatRolloutObservation(
   artifactsKind: string,
   subHeadingPrefix: "###" | "####",
   baselineArtifacts?: Readonly<Record<string, string>>,
+  baselineArtifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>,
 ): string {
   const deduplicatedTrajectory = deduplicateSubmitSummaryInTrajectory(
     rollout.trajectory,
@@ -555,7 +804,11 @@ function formatRolloutObservation(
     deduplicatedTrajectory.length > 0
       ? truncateTrajectory(deduplicatedTrajectory, maxTrajectoryChars)
       : "(empty)";
-  const artifactsSummary = formatArtifactsSummary(rollout, baselineArtifacts);
+  const artifactsSummary = formatArtifactsSummary(
+    rollout,
+    baselineArtifacts,
+    baselineArtifactMetadata,
+  );
 
   return [
     formatRolloutMetrics(rollout, subHeadingPrefix),
@@ -588,6 +841,7 @@ function formatProbeBranch(
   rollout: RolloutResult,
   fallbackUsed: boolean,
   baselineArtifacts?: Readonly<Record<string, string>>,
+  baselineArtifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>,
 ): string {
   const prefix = label.toLowerCase();
   const skillsCount = Object.keys(harness.skills).length;
@@ -599,6 +853,7 @@ function formatProbeBranch(
         `${prefix}_probe_artifacts`,
         "####",
         baselineArtifacts,
+        baselineArtifactMetadata,
       )
     : [
         "#### Probe Rollout",
@@ -680,7 +935,10 @@ export function buildSharedRunContextPrefix(input: SharedRunContextInput): strin
     wrapUntrustedData("task_prompt", input.task),
     "",
     "### Input File Metadata",
-    wrapUntrustedData("input_file_metadata", formatInputFileMetadata(input.inputs)),
+    wrapUntrustedData(
+      "input_file_metadata",
+      formatInputFileMetadata(input.inputs, input.inputFileLengths),
+    ),
   ].join("\n");
 
   const section4 = [
@@ -710,6 +968,7 @@ export function formatProbeComparison(input: ProbeComparisonInput): string {
       input.invRollout,
       input.invFallbackUsed,
       input.baselineArtifacts,
+      input.baselineArtifactMetadata,
     ),
     "",
     formatProbeBranch(
@@ -720,6 +979,7 @@ export function formatProbeComparison(input: ProbeComparisonInput): string {
       input.domRollout,
       input.domFallbackUsed,
       input.baselineArtifacts,
+      input.baselineArtifactMetadata,
     ),
   ].join("\n");
 }
@@ -756,6 +1016,7 @@ export function formatCandidateAndFinalRollout(input: ReflectSuffixInput): strin
       "final_artifacts",
       "####",
       input.baselineArtifacts,
+      input.baselineArtifactMetadata,
     ),
   ].join("\n");
 }

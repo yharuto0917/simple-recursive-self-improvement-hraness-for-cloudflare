@@ -1,4 +1,5 @@
 import type { Content } from "@google/genai";
+import { escapeInstructionBoundaryTags } from "../executor";
 import {
   applyPatchAndValidate,
   diffHarnesses,
@@ -83,8 +84,9 @@ export type {
 } from "./types";
 export { LIBRARY_ENTRY_LIMITS, MAX_GENERATION_ATTEMPTS } from "./types";
 
-const IMPROVER_CONTEXT_CLOSING_TAG_REGEX = /<\/improver_context\s*>/gi;
 const JSON_CODE_FENCE_REGEX = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
+const SKIPPED_COMPOSE_REASONING =
+  "Skipped compose LLM call because neither INV nor DOM proposed any harness changes.";
 
 function buildJsonRequest(params: {
   readonly model: string;
@@ -228,12 +230,8 @@ type UnifiedToolExtractionOutcome =
       readonly rawText: string;
     };
 
-function sanitizeImproverContextClosingTag(text: string): string {
-  return text.replace(IMPROVER_CONTEXT_CLOSING_TAG_REGEX, "<\\/improver_context>");
-}
-
 function buildImproverContextContent(sharedPrefix: string): Content {
-  const safeSharedPrefix = sanitizeImproverContextClosingTag(sharedPrefix);
+  const safeSharedPrefix = escapeInstructionBoundaryTags(sharedPrefix);
   return {
     role: "user",
     parts: [
@@ -400,7 +398,7 @@ async function runValidatedUnifiedToolGeneration<T>(params: {
         ...params.unifiedPool.inputPrefixContents,
         improverContextContent,
         improverAckContent,
-        { role: "user", parts: [{ text: currentDeltaPrompt }] },
+        { role: "user", parts: [{ text: escapeInstructionBoundaryTags(currentDeltaPrompt) }] },
       ],
       functionDeclarations: params.unifiedPool.tools,
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
@@ -552,20 +550,23 @@ interface ValidatedComposeSelection {
   readonly diff: HarnessDiff;
 }
 
+export function createSkippedComposeResult(baseHarness: HarnessTree): ComposeResult {
+  return {
+    decision: "KEEP_BASE",
+    reasoning: SKIPPED_COMPOSE_REASONING,
+    candidateHarness: baseHarness,
+    diff: diffHarnesses(baseHarness, baseHarness),
+    skippedLlm: true,
+    attempts: 0,
+    fallbackUsed: false,
+    validationIssues: [],
+    tokenUsage: createEmptyTokenUsageSummary(),
+  };
+}
+
 export async function composeHarness(params: ComposeHarnessParams): Promise<ComposeResult> {
   if (!params.invResult.diff.hasChanges && !params.domResult.diff.hasChanges) {
-    return {
-      decision: "KEEP_BASE",
-      reasoning:
-        "Skipped compose LLM call because neither INV nor DOM proposed any harness changes.",
-      candidateHarness: params.baseHarness,
-      diff: diffHarnesses(params.baseHarness, params.baseHarness),
-      skippedLlm: true,
-      attempts: 0,
-      fallbackUsed: false,
-      validationIssues: [],
-      tokenUsage: createEmptyTokenUsageSummary(),
-    };
+    return createSkippedComposeResult(params.baseHarness);
   }
 
   const attempt1Prompt = buildComposeRolePrompt({
@@ -580,7 +581,12 @@ export async function composeHarness(params: ComposeHarnessParams): Promise<Comp
     domRollout: params.domRollout,
     domFallbackUsed: params.domResult.fallbackUsed,
     ...(params.baseRollout !== undefined
-      ? { baselineArtifacts: params.baseRollout.artifacts }
+      ? {
+          baselineArtifacts: params.baseRollout.artifacts,
+          ...(params.baseRollout.artifactMetadata !== undefined
+            ? { baselineArtifactMetadata: params.baseRollout.artifactMetadata }
+            : {}),
+        }
       : {}),
   });
 
@@ -703,6 +709,9 @@ export async function reflectOnRollout(params: ReflectOnRolloutParams): Promise<
     candidateDiff: params.composeResult.diff,
     finalRollout: params.finalRollout,
     baselineArtifacts: params.baseRollout.artifacts,
+    ...(params.baseRollout.artifactMetadata !== undefined
+      ? { baselineArtifactMetadata: params.baseRollout.artifactMetadata }
+      : {}),
   });
 
   const outcome = await runValidatedImproverGeneration({

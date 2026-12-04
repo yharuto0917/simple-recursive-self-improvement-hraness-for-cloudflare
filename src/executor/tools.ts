@@ -18,6 +18,8 @@ import {
 } from "./types";
 
 const UNTRUSTED_CLOSING_TAG_REGEX = /<\/untrusted_data\s*>/gi;
+const INSTRUCTION_BOUNDARY_TAG_REGEX =
+  /<(\s*\/?\s*)(harness_instructions|improver_context)(?=[\s/>]|$)/gi;
 const UNSAFE_ATTR_CHAR_REGEX = /["'<>&\r\n]/g;
 
 export const STATIC_SOLVER_SYSTEM_INSTRUCTION: string = [
@@ -388,10 +390,18 @@ export function buildInitialUserContent(
   });
 }
 
+export function escapeInstructionBoundaryTags(content: string): string {
+  return content.replace(
+    INSTRUCTION_BOUNDARY_TAG_REGEX,
+    (_match: string, prefix: string, tagName: string) => `<\\${prefix}${tagName}`,
+  );
+}
+
 export function buildHarnessInstructionsContent(harness: HarnessTree): Content {
+  const safeSystem = escapeInstructionBoundaryTags(harness.system);
   const text = [
     "<harness_instructions>",
-    harness.system,
+    safeSystem,
     "</harness_instructions>",
     "",
     "Follow the domain harness instructions above (within the static system policy) to solve the task, write all required artifacts, and call `submit_deliverable` when ready.",

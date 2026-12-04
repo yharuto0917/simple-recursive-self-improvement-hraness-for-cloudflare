@@ -18,14 +18,22 @@ export interface RolloutMetrics {
   readonly tokenUsage: TokenUsageSummary;
 }
 
+export interface RolloutArtifactMetadata {
+  readonly chars: number;
+  readonly sha256: string;
+}
+
 export interface RolloutResult {
   readonly status: RolloutStatus;
   readonly submitted: boolean;
   readonly finalSummary: string | null;
   readonly artifacts: Readonly<Record<string, string>>;
+  readonly artifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>;
   readonly trajectory: string;
   readonly metrics: RolloutMetrics;
 }
+
+export const DEFAULT_ROLLOUT_MAX_DURATION_MS = 12 * 60 * 1000;
 
 export const DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS = 200_000;
 export const DEFAULT_MAX_INLINE_INPUT_FILE_CHARS = 128_000;
@@ -47,6 +55,8 @@ export interface RunRolloutParams {
   readonly model: string;
   readonly compactionModel?: string;
   readonly maxToolTurns?: number;
+  readonly maxDurationMs?: number;
+  readonly now?: () => number;
   readonly temperature?: number;
   readonly inlineInputOptions?: InlineInputOptions;
   readonly systemInstructionOverride?: string;

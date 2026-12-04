@@ -35,10 +35,13 @@ import {
   DO_RPC_STEP_CONFIG,
   LLM_STEP_CONFIG,
   type ProposeBranch,
+  ROLLOUT_SOFT_MAX_DURATION_MS,
+  ROLLOUT_STEP_CONFIG,
   type RunStepName,
   WORKFLOW_STEP_NAMES,
   type WorkflowRunContextState,
   type WorkflowStepName,
+  type WorkflowStepPolicy,
 } from "./types";
 
 export type HarnessAgentStub = DurableObjectStub<DomainHarnessAgent>;
@@ -119,8 +122,9 @@ export function runLlmStep<T extends Rpc.Serializable<T>>(
   step: AgentWorkflowStep,
   name: string,
   fn: () => Promise<T>,
+  stepConfig: WorkflowStepPolicy = LLM_STEP_CONFIG,
 ): Promise<T> {
-  return step.do(name, LLM_STEP_CONFIG, async () => {
+  return step.do(name, stepConfig, async () => {
     try {
       return await fn();
     } catch (err: unknown) {
@@ -153,29 +157,35 @@ export function executeRolloutStep(
   env: Env,
   opts: ExecuteRolloutStepOptions,
 ): Promise<RolloutResult> {
-  return runLlmStep(step, opts.workflowStepName, async () => {
-    const inputs = await resolveRunInputFiles(agent, opts.ctxState);
-    const unified = isUnifiedCachePoolEnabled(opts.ctxState);
+  return runLlmStep(
+    step,
+    opts.workflowStepName,
+    async () => {
+      const inputs = await resolveRunInputFiles(agent, opts.ctxState);
+      const unified = isUnifiedCachePoolEnabled(opts.ctxState);
 
-    const llm = createStepLlmClient(env);
-    const rollout = await runRollout({
-      llm,
-      harness: opts.harness,
-      task: opts.ctxState.input.prompt,
-      inputs,
-      model: opts.ctxState.config.solverModel,
-      maxToolTurns: opts.ctxState.config.maxToolTurns,
-      ...(unified
-        ? {
-            systemInstructionOverride: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
-            toolsOverride: UNIFIED_FUNCTION_DECLARATIONS,
-          }
-        : {}),
-    });
+      const llm = createStepLlmClient(env);
+      const rollout = await runRollout({
+        llm,
+        harness: opts.harness,
+        task: opts.ctxState.input.prompt,
+        inputs,
+        model: opts.ctxState.config.solverModel,
+        maxToolTurns: opts.ctxState.config.maxToolTurns,
+        maxDurationMs: ROLLOUT_SOFT_MAX_DURATION_MS,
+        ...(unified
+          ? {
+              systemInstructionOverride: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
+              toolsOverride: UNIFIED_FUNCTION_DECLARATIONS,
+            }
+          : {}),
+      });
 
-    await agent.saveRunStep(opts.ctxState.runId, opts.runStepName, rollout);
-    return projectRolloutForWorkflowState(rollout);
-  });
+      await agent.saveRunStep(opts.ctxState.runId, opts.runStepName, rollout);
+      return projectRolloutForWorkflowState(rollout);
+    },
+    ROLLOUT_STEP_CONFIG,
+  );
 }
 
 export function executeProposeStep(

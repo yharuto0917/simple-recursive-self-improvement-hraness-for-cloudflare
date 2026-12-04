@@ -42,6 +42,7 @@ export {
   buildInitialUserContent,
   buildSharedInputPrefixContents,
   EXECUTOR_FUNCTION_DECLARATIONS,
+  escapeInstructionBoundaryTags,
   SOLVER_CONTEXT_ACK_CONTENT,
   SOLVER_CONTEXT_ACK_TEXT,
   SOLVER_SHARED_DOC_ACK_CONTENT,
@@ -57,6 +58,7 @@ export type {
   CompactShortTermMemoryWithLlmResult,
   InlineInputOptions,
   InputEntry,
+  RolloutArtifactMetadata,
   RolloutMetrics,
   RolloutResult,
   RolloutStatus,
@@ -66,6 +68,7 @@ export {
   DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
   DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
   DEFAULT_MAX_SEPARATE_TURN_FILES,
+  DEFAULT_ROLLOUT_MAX_DURATION_MS,
   DEFAULT_SEPARATE_TURN_FILE_MIN_CHARS,
   EXECUTOR_LIMITS,
   SHORT_TERM_MEMORY_LIMITS,
@@ -78,6 +81,12 @@ const HOOK_BLOCK_LIMIT_EXCEEDED_LOG = `[HOOK BLOCK] Maximum beforeFinish block l
 
 export async function runRollout(params: RunRolloutParams): Promise<RolloutResult> {
   const maxToolTurns = params.maxToolTurns ?? RUNTIME_CONFIG_LIMITS.DEFAULT_MAX_TOOL_TURNS;
+  const now = params.now ?? Date.now;
+  const maxDurationMs =
+    params.maxDurationMs !== undefined && Number.isFinite(params.maxDurationMs)
+      ? Math.max(0, params.maxDurationMs)
+      : undefined;
+  const startedAt = maxDurationMs !== undefined ? now() : 0;
   const workspace = createVirtualWorkspace(params.inputs, params.harness.skills);
 
   const sharedPrefixContents = buildSharedInputPrefixContents(
@@ -120,7 +129,28 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
     },
   });
 
+  const hasExceededDurationBudget = (): number | null => {
+    if (maxDurationMs === undefined) {
+      return null;
+    }
+    const elapsedMs = Math.max(0, now() - startedAt);
+    return elapsedMs >= maxDurationMs ? elapsedMs : null;
+  };
+
+  const finishWithDurationBudgetExceeded = (elapsedMs: number): RolloutResult => {
+    trajectoryEvents.push({
+      kind: "observation_error",
+      text: `[ROLLOUT BUDGET] Soft duration limit reached (${elapsedMs}ms >= ${maxDurationMs}ms after ${turns} turn(s)); terminating rollout gracefully.`,
+    });
+    return buildResult("max_turns_exceeded");
+  };
+
   while (turns < maxToolTurns) {
+    const elapsedBeforeTurn = hasExceededDurationBudget();
+    if (elapsedBeforeTurn !== null) {
+      return finishWithDurationBudgetExceeded(elapsedBeforeTurn);
+    }
+
     const compacted = await compactShortTermMemoryWithLlm({
       contents,
       compactionCount,
@@ -136,6 +166,13 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
     if (compacted.compacted) {
       contents = compacted.contents;
       compactionCount = compacted.compactionCount;
+    }
+
+    if (compacted.llmUsage !== undefined) {
+      const elapsedAfterCompaction = hasExceededDurationBudget();
+      if (elapsedAfterCompaction !== null) {
+        return finishWithDurationBudgetExceeded(elapsedAfterCompaction);
+      }
     }
 
     const request: LlmToolTurnRequest = {

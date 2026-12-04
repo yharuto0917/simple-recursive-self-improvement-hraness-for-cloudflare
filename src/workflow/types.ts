@@ -10,6 +10,7 @@ import type {
   RunStepName,
   RunStepPayload,
 } from "../agent";
+import { DEFAULT_ROLLOUT_MAX_DURATION_MS } from "../executor";
 import type { RunDecision } from "../improver";
 
 export type {
@@ -66,6 +67,21 @@ export const LLM_STEP_CONFIG = Object.freeze({
     backoff: "exponential" as const,
   }),
   timeout: "5 minutes" as const,
+} as const) satisfies WorkflowStepPolicy;
+
+export const ROLLOUT_SOFT_MAX_DURATION_MS = DEFAULT_ROLLOUT_MAX_DURATION_MS;
+
+// Rollout steps span multiple LLM turns (each already retried at the Gemini SDK layer).
+// Normal long rollouts stop gracefully at ROLLOUT_SOFT_MAX_DURATION_MS (12m) before the
+// 15m workflow timeout, and limit: 0 structurally prevents full-rollout re-execution or
+// delayed saveRunStep overwrites if a step still hits the hard timeout.
+export const ROLLOUT_STEP_CONFIG = Object.freeze({
+  retries: Object.freeze({
+    limit: 0,
+    delay: "5 seconds" as const,
+    backoff: "constant" as const,
+  }),
+  timeout: "15 minutes" as const,
 } as const) satisfies WorkflowStepPolicy;
 
 export const DO_RPC_STEP_CONFIG = Object.freeze({

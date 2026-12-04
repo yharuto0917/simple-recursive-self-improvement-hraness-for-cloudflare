@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import type { RolloutResult } from "../src/executor";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_ROLLOUT_MAX_DURATION_MS, type RolloutResult } from "../src/executor";
 import {
   applyPatchAndValidate,
   createInitialHarness,
@@ -9,19 +9,37 @@ import {
 } from "../src/harness";
 import {
   type ComposeResult,
+  composeHarness,
   evaluateReflectGuards,
+  createSkippedComposeResult as improverCreateSkippedComposeResult,
   type LibraryEntry,
   type LibraryEntryInput,
+  type ProposeResult,
   type ReflectEvaluation,
   type ReflectOutput,
+  reflectOnRollout,
 } from "../src/improver";
 import {
   createEmptyTokenUsageSummary,
   LlmApiError,
+  type LlmClient,
   LlmJsonParseError,
+  type LlmJsonRequest,
+  type LlmJsonResponse,
   toLlmApiError,
 } from "../src/llm";
-import { buildSharedRunContextPrefix } from "../src/prompts";
+import {
+  buildArtifactMetadata,
+  buildComposeRolePrompt,
+  buildReflectRolePrompt,
+  buildSharedRunContextPrefix,
+  computeSha256Hex,
+  formatArtifactsSummary,
+  TRAJECTORY_TRUNCATION_MARKER,
+  TRUNCATION_SUFFIX,
+  truncateHead,
+  truncateTrajectory,
+} from "../src/prompts";
 import {
   buildKeepBaseCommitPayload,
   buildPostReflectCommitPayload,
@@ -36,10 +54,16 @@ import {
 import {
   DO_RPC_STEP_CONFIG,
   LLM_STEP_CONFIG,
+  ROLLOUT_SOFT_MAX_DURATION_MS,
+  ROLLOUT_STEP_CONFIG,
   type RunExecutionContext,
   WORKFLOW_STATE_LIMITS,
   WORKFLOW_STEP_NAMES,
 } from "../src/workflow/types";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -220,12 +244,34 @@ describe("workflow/types constants", () => {
     expect(Object.isFrozen(DO_RPC_STEP_CONFIG)).toBe(true);
     expect(Object.isFrozen(DO_RPC_STEP_CONFIG.retries)).toBe(true);
 
+    expect(ROLLOUT_STEP_CONFIG).toEqual({
+      retries: { limit: 0, delay: "5 seconds", backoff: "constant" },
+      timeout: "15 minutes",
+    });
+    expect(Object.isFrozen(ROLLOUT_STEP_CONFIG)).toBe(true);
+    expect(Object.isFrozen(ROLLOUT_STEP_CONFIG.retries)).toBe(true);
+
     expect(WORKFLOW_STATE_LIMITS.MAX_INLINE_INPUT_FILES_BYTES).toBe(64 * 1024);
     expect(WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS).toBeGreaterThan(0);
     expect(WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACTS_TOTAL_CHARS).toBeGreaterThanOrEqual(
       WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS,
     );
     expect(Object.isFrozen(WORKFLOW_STATE_LIMITS)).toBe(true);
+  });
+
+  it("ensures ROLLOUT_STEP_CONFIG timeout (15m) exceeds ROLLOUT_SOFT_MAX_DURATION_MS (12m) with ample buffer and disables rollout retries", () => {
+    const match = /^(\d+)\s+minutes$/.exec(ROLLOUT_STEP_CONFIG.timeout);
+    expect(match).not.toBeNull();
+    const rolloutStepTimeoutMs = Number(match?.[1] ?? 0) * 60 * 1_000;
+
+    expect(rolloutStepTimeoutMs).toBe(15 * 60 * 1_000);
+    expect(ROLLOUT_SOFT_MAX_DURATION_MS).toBe(12 * 60 * 1_000);
+    expect(ROLLOUT_SOFT_MAX_DURATION_MS).toBe(DEFAULT_ROLLOUT_MAX_DURATION_MS);
+    expect(rolloutStepTimeoutMs).toBeGreaterThan(ROLLOUT_SOFT_MAX_DURATION_MS);
+    expect(rolloutStepTimeoutMs - ROLLOUT_SOFT_MAX_DURATION_MS).toBeGreaterThanOrEqual(
+      3 * 60 * 1_000,
+    );
+    expect(ROLLOUT_STEP_CONFIG.retries.limit).toBe(0);
   });
 });
 
@@ -338,7 +384,7 @@ describe("projectContextForWorkflowState (1 MiB state limit protection)", () => 
 });
 
 describe("projectRolloutForWorkflowState (200 KiB artifact preview compression & key preservation)", () => {
-  it("preserves small rollouts verbatim without truncation", () => {
+  it("preserves small rollouts verbatim without truncation and populates full-content artifactMetadata", () => {
     const rollout = makeRollout({
       finalSummary: "Short summary.",
       artifacts: {
@@ -349,9 +395,19 @@ describe("projectRolloutForWorkflowState (200 KiB artifact preview compression &
 
     const projected = projectRolloutForWorkflowState(rollout);
 
-    expect(projected).toEqual(rollout);
+    expect(projected).toEqual({
+      ...rollout,
+      artifactMetadata: buildArtifactMetadata(rollout.artifacts),
+    });
+    expect(projected.artifactMetadata).toEqual({
+      "notes.md": { chars: 8, sha256: computeSha256Hex("all good") },
+      "out.json": { chars: 11, sha256: computeSha256Hex('{"ok":true}') },
+    });
     expect(projected.artifacts).not.toBe(rollout.artifacts);
     expect(projected.metrics.loadedSkills).not.toBe(rollout.metrics.loadedSkills);
+
+    // Re-projecting an already-projected rollout is idempotent and keeps original metadata
+    expect(projectRolloutForWorkflowState(projected)).toEqual(projected);
   });
 
   it("compresses 200 KiB artifacts to preview caps while preserving every artifact key and staying < 100 KiB", () => {
@@ -421,8 +477,366 @@ describe("projectRolloutForWorkflowState (200 KiB artifact preview compression &
     expect(projected.artifacts["massive.json"]?.length).toBe(
       WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS,
     );
-    expect(projected.artifacts["massive.json"]?.endsWith("...[truncated]")).toBe(true);
+    expect(projected.artifacts["massive.json"]?.endsWith(TRUNCATION_SUFFIX)).toBe(true);
+    expect(projected.artifacts["massive.json"]).toBe(
+      truncateHead(
+        "x".repeat(200 * 1024),
+        WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS,
+      ),
+    );
+    expect(projected.trajectory).toBe(
+      truncateTrajectory(rollout.trajectory, WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_TRAJECTORY_CHARS),
+    );
+    expect(projected.artifactMetadata?.["massive.json"]).toEqual({
+      chars: 200 * 1024,
+      sha256: computeSha256Hex("x".repeat(200 * 1024)),
+    });
     expect(utf8ByteLength(projected)).toBeLessThan(100 * 1024);
+  });
+});
+
+describe("projected rollout artifact comparison regression (Bug fix: full-content hash & original chars)", () => {
+  function extractArtifactSectionBody(rendered: string, artifactHeader: string): string {
+    const start = rendered.indexOf(artifactHeader);
+    expect(start, `Expected header "${artifactHeader}" to appear`).toBeGreaterThanOrEqual(0);
+    const bodyStart = start + artifactHeader.length;
+    const nextDelimiter = rendered.indexOf("\n\n--- ", bodyStart);
+    const nextUntrustedEnd = rendered.indexOf("\n</untrusted_data>", bodyStart);
+    const endCandidates = [nextDelimiter, nextUntrustedEnd].filter((idx) => idx >= 0);
+    const end = endCandidates.length > 0 ? Math.min(...endCandidates) : rendered.length;
+    return rendered.slice(bodyStart, end);
+  }
+
+  function makeMockJsonLlm(responseObj: unknown): {
+    readonly llm: LlmClient;
+    readonly prompts: string[];
+  } {
+    const prompts: string[] = [];
+    const llm: LlmClient = {
+      async generateToolTurn(): Promise<never> {
+        throw new Error("generateToolTurn should not be called in JSON prompt verification test");
+      },
+      async generateJson(req: LlmJsonRequest): Promise<LlmJsonResponse> {
+        prompts.push(req.prompt);
+        return {
+          rawText: JSON.stringify(responseObj),
+          parsed: responseObj,
+          usage: {
+            promptTokens: 100,
+            cachedContentTokens: 0,
+            outputTokens: 20,
+            thoughtTokens: 0,
+          },
+        };
+      },
+    };
+    return { llm, prompts };
+  }
+
+  it("does NOT mark >2,000-char artifacts with identical >=1,986-char head and different tail as identical, and displays original full char count", async () => {
+    const sharedHead = `HEADER-${"A".repeat(2_100)}-BODY-`;
+    expect(sharedHead.length).toBeGreaterThan(1_986);
+
+    const baseContent = `${sharedHead}${"B".repeat(3_010 - sharedHead.length)}`;
+    const finalContent = `${sharedHead}${"F".repeat(3_045 - sharedHead.length)}`;
+    const sameLenDifferentTail = `${sharedHead}${"D".repeat(3_045 - sharedHead.length)}`;
+    expect(baseContent.length).toBe(3_010);
+    expect(finalContent.length).toBe(3_045);
+    expect(sameLenDifferentTail.length).toBe(3_045);
+
+    const projectedBase = projectRolloutForWorkflowState(
+      makeRollout({
+        artifacts: {
+          "report.md": baseContent,
+          "same-length.md": finalContent,
+        },
+      }),
+    );
+    const projectedFinal = projectRolloutForWorkflowState(
+      makeRollout({
+        artifacts: {
+          "report.md": finalContent,
+          "same-length.md": sameLenDifferentTail,
+        },
+      }),
+    );
+
+    // Precondition: projected previews are identical strings (truncated at 2,000 chars)
+    expect(projectedBase.artifacts["report.md"]).toBe(projectedFinal.artifacts["report.md"]);
+    expect(projectedBase.artifacts["report.md"]?.length).toBe(
+      WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS,
+    );
+    expect(projectedBase.artifacts["same-length.md"]).toBe(
+      projectedFinal.artifacts["same-length.md"],
+    );
+
+    // 1) formatArtifactsSummary (both RolloutResult baseline and artifacts+metadata baseline)
+    for (const summary of [
+      formatArtifactsSummary(projectedFinal, projectedBase),
+      formatArtifactsSummary(
+        projectedFinal,
+        projectedBase.artifacts,
+        projectedBase.artifactMetadata,
+      ),
+    ]) {
+      expect(summary).not.toContain("(identical to Base Rollout artifact)");
+      expect(summary).toContain("--- report.md (3045 chars) ---");
+      expect(summary).toContain("--- same-length.md (3045 chars) ---");
+      expect(summary).not.toContain("--- report.md (2000 chars) ---");
+    }
+
+    // 2) buildReflectRolePrompt
+    const baseHarness = createInitialHarness();
+    const { candidateHarness, diff } = makeCandidateHarnessAndDiff(baseHarness);
+    const reflectPrompt = buildReflectRolePrompt({
+      composeDecision: "ADOPT_INV",
+      composeReasoning: "Improved tail details in report.md.",
+      candidateHarness,
+      candidateDiff: diff,
+      finalRollout: projectedFinal,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+    expect(reflectPrompt).not.toContain("(identical to Base Rollout artifact)");
+    expect(reflectPrompt).toContain("--- report.md (3045 chars) ---");
+    expect(reflectPrompt).toContain("--- same-length.md (3045 chars) ---");
+
+    // 3) buildComposeRolePrompt
+    const composePrompt = buildComposeRolePrompt({
+      invHypothesis: "Refine report tail.",
+      invHarness: candidateHarness,
+      invDiff: diff,
+      invRollout: projectedFinal,
+      invFallbackUsed: false,
+      domHypothesis: "No-op DOM.",
+      domHarness: baseHarness,
+      domDiff: diffHarnesses(baseHarness, baseHarness),
+      domRollout: projectedBase,
+      domFallbackUsed: false,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+    const invArtifactsStart = composePrompt.indexOf('<untrusted_data kind="inv_probe_artifacts">');
+    const invArtifactsEnd = composePrompt.indexOf("</untrusted_data>", invArtifactsStart);
+    const invArtifactsBlock = composePrompt.slice(invArtifactsStart, invArtifactsEnd);
+    expect(invArtifactsBlock).not.toContain("(identical to Base Rollout artifact)");
+    expect(invArtifactsBlock).toContain("--- report.md (3045 chars) ---");
+    expect(invArtifactsBlock).toContain("--- same-length.md (3045 chars) ---");
+
+    // 4) Production call chain via composeHarness & reflectOnRollout
+    const invPropose: ProposeResult = {
+      role: "INV",
+      hypothesis: "Refine report tail.",
+      harness: candidateHarness,
+      diff,
+      attempts: 1,
+      fallbackUsed: false,
+      validationIssues: [],
+      tokenUsage: createEmptyTokenUsageSummary(),
+    };
+    const domPropose: ProposeResult = {
+      role: "DOM",
+      hypothesis: "No changes needed.",
+      harness: baseHarness,
+      diff: diffHarnesses(baseHarness, baseHarness),
+      attempts: 1,
+      fallbackUsed: false,
+      validationIssues: [],
+      tokenUsage: createEmptyTokenUsageSummary(),
+    };
+    const composeMock = makeMockJsonLlm({
+      decision: "ADOPT_INV",
+      reasoning: "INV updated the tail of report.md.",
+      patch: null,
+    });
+    const composeRes = await composeHarness({
+      llm: composeMock.llm,
+      model: "gemini-4-hydrogen",
+      baseHarness,
+      sharedPrefix: "shared-prefix",
+      baseRollout: projectedBase,
+      invResult: invPropose,
+      invRollout: projectedFinal,
+      domResult: domPropose,
+      domRollout: projectedBase,
+    });
+    const sentComposePrompt = composeMock.prompts[0] ?? "";
+    const sentInvStart = sentComposePrompt.indexOf('<untrusted_data kind="inv_probe_artifacts">');
+    const sentInvEnd = sentComposePrompt.indexOf("</untrusted_data>", sentInvStart);
+    expect(sentComposePrompt.slice(sentInvStart, sentInvEnd)).not.toContain(
+      "(identical to Base Rollout artifact)",
+    );
+    expect(sentComposePrompt.slice(sentInvStart, sentInvEnd)).toContain(
+      "--- report.md (3045 chars) ---",
+    );
+
+    const reflectMock = makeMockJsonLlm(makeReflectOutput());
+    await reflectOnRollout({
+      llm: reflectMock.llm,
+      model: "gemini-4-hydrogen",
+      sharedPrefix: "shared-prefix",
+      composeResult: composeRes,
+      baseRollout: projectedBase,
+      finalRollout: projectedFinal,
+    });
+    const sentReflectPrompt = reflectMock.prompts[0] ?? "";
+    expect(sentReflectPrompt).not.toContain("(identical to Base Rollout artifact)");
+    expect(sentReflectPrompt).toContain("--- report.md (3045 chars) ---");
+  });
+
+  it("does NOT mark different artifacts compressed to empty string beyond 8,000-char budget as identical, and explicitly notes preview omission with original char count", () => {
+    // 4 identical 2,500-char files consume all 8,000 chars of MAX_WORKFLOW_ARTIFACTS_TOTAL_CHARS
+    // (4 x 2,000-char previews), compressing z-overflow-*.md to "" in both Base and Final.
+    const fillerArtifacts: Record<string, string> = {
+      "a-01.txt": "1".repeat(2_500),
+      "a-02.txt": "2".repeat(2_500),
+      "a-03.txt": "3".repeat(2_500),
+      "a-04.txt": "4".repeat(2_500),
+    };
+
+    const projectedBase = projectRolloutForWorkflowState(
+      makeRollout({
+        artifacts: {
+          ...fillerArtifacts,
+          "z-overflow-diff.md": `BASE-${"X".repeat(3_115)}`,
+          "z-overflow-same-len.md": `BASE-${"M".repeat(2_395)}`,
+        },
+      }),
+    );
+    const projectedFinal = projectRolloutForWorkflowState(
+      makeRollout({
+        artifacts: {
+          ...fillerArtifacts,
+          "z-overflow-diff.md": `FINAL-${"Y".repeat(3_274)}`,
+          "z-overflow-same-len.md": `FINAL-${"N".repeat(2_394)}`,
+        },
+      }),
+    );
+
+    // Precondition: both overflow artifacts were compressed to "" after exhausting the 8,000-char budget
+    expect(projectedBase.artifacts["z-overflow-diff.md"]).toBe("");
+    expect(projectedFinal.artifacts["z-overflow-diff.md"]).toBe("");
+    expect(projectedBase.artifacts["z-overflow-same-len.md"]).toBe("");
+    expect(projectedFinal.artifacts["z-overflow-same-len.md"]).toBe("");
+    expect(projectedFinal.artifactMetadata?.["z-overflow-diff.md"]?.chars).toBe(3_280);
+    expect(projectedFinal.artifactMetadata?.["z-overflow-same-len.md"]?.chars).toBe(2_400);
+
+    const baseHarness = createInitialHarness();
+    const { candidateHarness, diff } = makeCandidateHarnessAndDiff(baseHarness);
+
+    const summary = formatArtifactsSummary(projectedFinal, projectedBase);
+    const reflectPrompt = buildReflectRolePrompt({
+      composeDecision: "ADOPT_INV",
+      composeReasoning: "Updated overflow artifacts.",
+      candidateHarness,
+      candidateDiff: diff,
+      finalRollout: projectedFinal,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+    const composePrompt = buildComposeRolePrompt({
+      invHypothesis: "Update overflow artifacts.",
+      invHarness: candidateHarness,
+      invDiff: diff,
+      invRollout: projectedFinal,
+      invFallbackUsed: false,
+      domHypothesis: "No-op DOM.",
+      domHarness: baseHarness,
+      domDiff: diffHarnesses(baseHarness, baseHarness),
+      domRollout: projectedBase,
+      domFallbackUsed: false,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+
+    for (const rendered of [summary, reflectPrompt, composePrompt]) {
+      const diffBody = extractArtifactSectionBody(
+        rendered,
+        "--- z-overflow-diff.md (3280 chars) ---\n",
+      );
+      expect(diffBody).toBe("(preview omitted due to workflow state budget; 3280 chars)");
+      expect(diffBody).not.toContain("(identical to Base Rollout artifact)");
+
+      const sameLenBody = extractArtifactSectionBody(
+        rendered,
+        "--- z-overflow-same-len.md (2400 chars) ---\n",
+      );
+      expect(sameLenBody).toBe("(preview omitted due to workflow state budget; 2400 chars)");
+      expect(sameLenBody).not.toContain("(identical to Base Rollout artifact)");
+    }
+  });
+
+  it("marks genuinely identical >2,000-char and >8,000-char-overflow artifacts as identical while showing original full char counts", () => {
+    const identicalArtifacts: Record<string, string> = {
+      "a-01.txt": `A1-${"a".repeat(2_497)}`,
+      "a-02.txt": `A2-${"b".repeat(2_497)}`,
+      "a-03.txt": `A3-${"c".repeat(2_497)}`,
+      "a-04.txt": `A4-${"d".repeat(2_497)}`,
+      "z-overflow-identical.md": `OVERFLOW-${"z".repeat(3_391)}`,
+    };
+    expect(identicalArtifacts["a-01.txt"]?.length).toBe(2_500);
+    expect(identicalArtifacts["z-overflow-identical.md"]?.length).toBe(3_400);
+
+    const projectedBase = projectRolloutForWorkflowState(
+      makeRollout({ artifacts: identicalArtifacts }),
+    );
+    const projectedFinal = projectRolloutForWorkflowState(
+      makeRollout({ artifacts: { ...identicalArtifacts } }),
+    );
+
+    // Precondition: a-01.txt is truncated to 2,000 chars and z-overflow-identical.md is compressed to ""
+    expect(projectedFinal.artifacts["a-01.txt"]?.length).toBe(
+      WORKFLOW_STATE_LIMITS.MAX_WORKFLOW_ARTIFACT_PREVIEW_CHARS,
+    );
+    expect(projectedFinal.artifacts["a-01.txt"]?.endsWith(TRUNCATION_SUFFIX)).toBe(true);
+    expect(projectedFinal.artifacts["z-overflow-identical.md"]).toBe("");
+
+    const baseHarness = createInitialHarness();
+    const { candidateHarness, diff } = makeCandidateHarnessAndDiff(baseHarness);
+
+    const summary = formatArtifactsSummary(projectedFinal, projectedBase);
+    const reflectPrompt = buildReflectRolePrompt({
+      composeDecision: "ADOPT_INV",
+      composeReasoning: "Outputs remained identical.",
+      candidateHarness,
+      candidateDiff: diff,
+      finalRollout: projectedFinal,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+    const composePrompt = buildComposeRolePrompt({
+      invHypothesis: "Test identical large outputs.",
+      invHarness: candidateHarness,
+      invDiff: diff,
+      invRollout: projectedFinal,
+      invFallbackUsed: false,
+      domHypothesis: "No-op DOM.",
+      domHarness: baseHarness,
+      domDiff: diffHarnesses(baseHarness, baseHarness),
+      domRollout: projectedBase,
+      domFallbackUsed: false,
+      baselineArtifacts: projectedBase.artifacts,
+      baselineArtifactMetadata: projectedBase.artifactMetadata,
+    });
+
+    for (const rendered of [summary, reflectPrompt, composePrompt]) {
+      expect(rendered).toContain(
+        "--- a-01.txt (2500 chars) ---\n(identical to Base Rollout artifact)",
+      );
+      expect(rendered).toContain(
+        "--- z-overflow-identical.md (3400 chars) ---\n(identical to Base Rollout artifact)",
+      );
+      expect(rendered).not.toContain("(preview omitted due to workflow state budget;");
+    }
+
+    // Safety fallback: if artifactMetadata is present on a projected rollout but missing a key,
+    // never fall back to truncated preview equality.
+    const partialMetaFinal: RolloutResult = {
+      ...projectedFinal,
+      artifactMetadata: {},
+    };
+    const safeSummary = formatArtifactsSummary(partialMetaFinal, projectedBase);
+    expect(safeSummary).not.toContain("(identical to Base Rollout artifact)");
   });
 });
 
@@ -486,10 +900,14 @@ describe("buildRunSharedPrefix (deterministic prefix matching for implicit cache
       baseRollout,
     });
 
+    const repeatSpy = vi.spyOn(String.prototype, "repeat");
     const invPrefix = buildRunSharedPrefix(ctxState, baseRollout);
     const domPrefix = buildRunSharedPrefix(ctxState, baseRollout);
     const composePrefix = buildRunSharedPrefix(ctxState, baseRollout);
     const reflectPrefix = buildRunSharedPrefix(ctxState, baseRollout);
+
+    // Nit 2 regression: filesOmitted=true formats inputFileLengths directly without allocating whitespace strings
+    expect(repeatSpy).not.toHaveBeenCalled();
 
     expect(invPrefix).toBe(directPrefix);
     expect(domPrefix).toBe(invPrefix);
@@ -499,10 +917,32 @@ describe("buildRunSharedPrefix (deterministic prefix matching for implicit cache
     expect(invPrefix).toContain(`- m-log.txt (${128 * 1024} chars)`);
     expect(invPrefix).toContain(`- z-data.txt (${128 * 1024} chars)`);
   });
+
+  it("handles arbitrarily large inputFileLengths when filesOmitted=true without string allocation", () => {
+    const ctxState = {
+      ...projectContextForWorkflowState(
+        makeExecutionContext({ input: { prompt: "Inspect archive.", files: {} } }),
+      ),
+      filesOmitted: true,
+      inputFileLengths: {
+        "huge-archive.bin": 2_000_000_000,
+      },
+    };
+    const baseRollout = projectRolloutForWorkflowState(makeRollout());
+
+    const repeatSpy = vi.spyOn(String.prototype, "repeat");
+    const prefix = buildRunSharedPrefix(ctxState, baseRollout);
+
+    expect(repeatSpy).not.toHaveBeenCalled();
+    expect(prefix).toContain("- huge-archive.bin (2000000000 chars)");
+  });
 });
 
 describe("workflow branching and commit payload builders", () => {
-  it("createSkippedComposeResult returns KEEP_BASE with skippedLlm=true and zero tokenUsage", () => {
+  it("createSkippedComposeResult re-exports the exact src/improver implementation and returns KEEP_BASE with skippedLlm=true and zero tokenUsage", () => {
+    expect(createSkippedComposeResult).toBe(improverCreateSkippedComposeResult);
+    expect(TRAJECTORY_TRUNCATION_MARKER).toBe("\n...[trajectory truncated]...\n");
+
     const baseHarness = createInitialHarness();
     const skipped = createSkippedComposeResult(baseHarness);
 
