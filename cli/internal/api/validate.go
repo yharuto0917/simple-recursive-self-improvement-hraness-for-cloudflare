@@ -1,0 +1,293 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Validation and query bounds matching Workers src/http/validators.ts,
+// src/harness/types.ts, and src/agent/types.ts.
+const (
+	MaxTaskIDChars     = 128
+	MaxPromptChars     = 32_000
+	MaxFilesCount      = 50
+	MaxSingleFileBytes = 128 * 1024
+	MaxTotalFilesBytes = 384 * 1024
+
+	MaxTaskBodyBytes   = 512 * 1024
+	MaxConfigBodyBytes = 16 * 1024
+
+	MinToolTurns = 1
+	MaxToolTurns = 30
+
+	MaxFilenameChars    = 128
+	MaxSystemChars      = 8_000
+	MaxSkillsTotalChars = 24_000
+
+	DefaultRunsLimit    = 20
+	MinRunsLimit        = 1
+	MaxRunsLimit        = 100
+	DefaultHarnessLimit = 20
+	MinHarnessLimit     = 1
+	MaxHarnessLimit     = 100
+	DefaultLibraryLimit = 50
+	MinLibraryLimit     = 1
+	MaxLibraryLimit     = 200
+)
+
+var (
+	domainRegex          = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]{0,63}\z`)
+	runIDRegex           = regexp.MustCompile(`\Arun_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z`)
+	modelNameRegex       = regexp.MustCompile(`\A[a-z0-9][a-z0-9._-]{0,127}\z`)
+	virtualFilenameRegex = regexp.MustCompile(`\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z`)
+)
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x1f || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// utf16Len returns the string length in UTF-16 code units, matching JavaScript String.length.
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// ValidateDomain checks that domain matches /^[a-z0-9][a-z0-9_-]{0,63}$/.
+func ValidateDomain(domain string) error {
+	if !domainRegex.MatchString(domain) {
+		return fmt.Errorf("invalid domain %q: must match ^[a-z0-9][a-z0-9_-]{0,63}$", domain)
+	}
+	return nil
+}
+
+// ValidateRunID checks that runID matches /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.
+func ValidateRunID(runID string) error {
+	if !runIDRegex.MatchString(runID) {
+		return fmt.Errorf("invalid runId %q: expected format run_<uuid>", runID)
+	}
+	return nil
+}
+
+// ValidateAPIURL trims surrounding whitespace and trailing slashes and validates http/https scheme and host.
+func ValidateAPIURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("API URL must not be empty")
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid API URL %q: %w", raw, err)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid API URL %q: scheme must be http or https", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid API URL %q: host is required", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid API URL %q: query string and fragment are not allowed", raw)
+	}
+
+	u.Scheme = scheme
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// ValidateModelName checks that model matches /^[a-z0-9][a-z0-9._-]{0,127}$/ with no outer whitespace.
+func ValidateModelName(model string) error {
+	if model == "" {
+		return errors.New("model name must not be empty")
+	}
+	if strings.TrimSpace(model) != model {
+		return fmt.Errorf("invalid model name %q: must not contain leading or trailing whitespace", model)
+	}
+	if !modelNameRegex.MatchString(model) {
+		return fmt.Errorf("invalid model name %q: must match ^[a-z0-9][a-z0-9._-]{0,127}$", model)
+	}
+	return nil
+}
+
+// ValidateMaxToolTurns checks that turns is within 1..30 inclusive.
+func ValidateMaxToolTurns(turns int) error {
+	if turns < MinToolTurns || turns > MaxToolTurns {
+		return fmt.Errorf("maxToolTurns must be between %d and %d (got %d)", MinToolTurns, MaxToolTurns, turns)
+	}
+	return nil
+}
+
+// ValidateVirtualFilename validates a virtual input/artifact path matching src/harness/index.ts.
+func ValidateVirtualFilename(name string) error {
+	if name == "" {
+		return errors.New("filename must be a non-empty string")
+	}
+	if utf16Len(name) > MaxFilenameChars {
+		return fmt.Errorf("filename %q exceeds maximum length of %d characters", name, MaxFilenameChars)
+	}
+	if hasControlChar(name) {
+		return fmt.Errorf("filename %q must not contain control characters", name)
+	}
+	if strings.Contains(name, `\`) {
+		return fmt.Errorf("filename %q must not contain backslashes", name)
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("filename %q must be a relative path without a leading '/'", name)
+	}
+	if !virtualFilenameRegex.MatchString(name) {
+		return fmt.Errorf("filename %q must contain only [A-Za-z0-9._-] segments separated by single '/'", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("filename %q must not contain '.' or '..' path segments", name)
+		}
+	}
+	return nil
+}
+
+// ValidateTaskID validates taskId matching src/http/validators.ts.
+func ValidateTaskID(taskID string) error {
+	if hasControlChar(taskID) {
+		return errors.New("taskId must not contain control characters")
+	}
+	trimmed := strings.TrimSpace(taskID)
+	n := utf16Len(trimmed)
+	if n < 1 || n > MaxTaskIDChars {
+		return fmt.Errorf("taskId must be between 1 and %d characters after trimming", MaxTaskIDChars)
+	}
+	return nil
+}
+
+// ValidatePrompt validates prompt matching src/http/validators.ts.
+func ValidatePrompt(prompt string) error {
+	trimmed := strings.TrimSpace(prompt)
+	n := utf16Len(trimmed)
+	if n < 1 || n > MaxPromptChars {
+		return fmt.Errorf("prompt must be between 1 and %d characters after trimming", MaxPromptChars)
+	}
+	return nil
+}
+
+// ValidateFileSize checks a single file's byte size against MaxSingleFileBytes.
+func ValidateFileSize(name string, sizeBytes int) error {
+	if sizeBytes < 0 {
+		return fmt.Errorf("file %q has negative size %d", name, sizeBytes)
+	}
+	if sizeBytes > MaxSingleFileBytes {
+		return fmt.Errorf("file %q exceeds maximum allowed size of %d bytes (got %d)", name, MaxSingleFileBytes, sizeBytes)
+	}
+	return nil
+}
+
+// ValidateFiles validates file count (<=50), virtual filenames, single file size (<=128 KiB),
+// and total file bytes (<=384 KiB), matching src/http/validators.ts.
+func ValidateFiles(files map[string]string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if len(files) > MaxFilesCount {
+		return fmt.Errorf("files must contain at most %d entries (got %d)", MaxFilesCount, len(files))
+	}
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	totalBytes := 0
+	for _, name := range names {
+		if err := ValidateVirtualFilename(name); err != nil {
+			return fmt.Errorf("invalid filename %q: %w", name, err)
+		}
+		fileBytes := len(files[name])
+		if err := ValidateFileSize(name, fileBytes); err != nil {
+			return err
+		}
+		totalBytes += fileBytes
+		if totalBytes > MaxTotalFilesBytes {
+			return fmt.Errorf("total files size exceeds maximum allowed size of %d bytes", MaxTotalFilesBytes)
+		}
+	}
+	return nil
+}
+
+// ValidateLimit validates an integer query parameter against inclusive [min, max] bounds.
+func ValidateLimit(limit, minVal, maxVal int, name string) error {
+	if limit < minVal || limit > maxVal {
+		return fmt.Errorf("query parameter %q must be between %d and %d (got %d)", name, minVal, maxVal, limit)
+	}
+	return nil
+}
+
+// ValidateEnqueueTaskRequest performs pre-flight validation of POST /domains/:domain/tasks.
+func ValidateEnqueueTaskRequest(req EnqueueTaskRequest) error {
+	if err := ValidateTaskID(req.TaskID); err != nil {
+		return err
+	}
+	if err := ValidatePrompt(req.Prompt); err != nil {
+		return err
+	}
+	if err := ValidateFiles(req.Files); err != nil {
+		return err
+	}
+	if req.Config != nil {
+		if req.Config.SolverModel != nil {
+			if err := ValidateModelName(*req.Config.SolverModel); err != nil {
+				return fmt.Errorf("config.solverModel: %w", err)
+			}
+		}
+		if req.Config.ImproverModel != nil {
+			if err := ValidateModelName(*req.Config.ImproverModel); err != nil {
+				return fmt.Errorf("config.improverModel: %w", err)
+			}
+		}
+		if req.Config.MaxToolTurns != nil {
+			if err := ValidateMaxToolTurns(*req.Config.MaxToolTurns); err != nil {
+				return fmt.Errorf("config.maxToolTurns: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateConfigPatchRequest performs pre-flight validation of PATCH /domains/:domain/config.
+func ValidateConfigPatchRequest(req ConfigPatchRequest) error {
+	if !req.HasChanges() {
+		return errors.New("config patch must specify at least one of: solverModel, improverModel, maxToolTurns")
+	}
+	if req.SolverModel.Present && req.SolverModel.Value != nil {
+		if err := ValidateModelName(*req.SolverModel.Value); err != nil {
+			return fmt.Errorf("solverModel: %w", err)
+		}
+	}
+	if req.ImproverModel.Present && req.ImproverModel.Value != nil {
+		if err := ValidateModelName(*req.ImproverModel.Value); err != nil {
+			return fmt.Errorf("improverModel: %w", err)
+		}
+	}
+	if req.MaxToolTurns.Present && req.MaxToolTurns.Value != nil {
+		if err := ValidateMaxToolTurns(*req.MaxToolTurns.Value); err != nil {
+			return fmt.Errorf("maxToolTurns: %w", err)
+		}
+	}
+	return nil
+}

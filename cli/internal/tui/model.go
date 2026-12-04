@@ -1,0 +1,756 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
+	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
+)
+
+// Model is the root Bubble Tea v2 model coordinating tabs, polling, and modals.
+type Model struct {
+	client  Client
+	opts    Options
+	baseCtx context.Context
+	now     func() time.Time
+	theme   render.Theme
+
+	width  int
+	height int
+	layout Layout
+
+	activeTab Tab
+	focus     FocusPane
+	showHelp  bool
+
+	runsTab     RunsTab
+	harnessTab  HarnessTab
+	libraryTab  LibraryTab
+	configModal ConfigModal
+
+	config    api.DomainConfigResponse
+	hasConfig bool
+
+	spinner       spinner.Model
+	spinnerActive bool
+
+	isLive              bool
+	wasActive           bool
+	pollScheduled       bool
+	pollToken           uint64
+	pendingInitialRunID string
+	lastUpdated         time.Time
+
+	runsSeq        uint64
+	runDetailSeq   uint64
+	harnessSeq     uint64
+	librarySeq     uint64
+	configSeq      uint64
+	configPatchSeq uint64
+
+	errMsg        string
+	toastMsg      string
+	toastIsError  bool
+	toastID       uint64
+	toastDuration time.Duration
+}
+
+var _ tea.Model = Model{}
+
+// NewModel constructs the interactive dashboard model with dependency-injected Client and Options.
+func NewModel(client Client, opts Options) Model {
+	norm := normalizeOptions(opts)
+	theme := render.DefaultTheme()
+	layout := ComputeLayout(DefaultWidth, DefaultHeight)
+
+	sp := spinner.New(
+		spinner.WithSpinner(spinner.MiniDot),
+		spinner.WithStyle(theme.LiveBadge),
+	)
+
+	runsTab := NewRunsTab(theme)
+	runsTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+	runsTab.SetSpinnerView(sp.View())
+
+	harnessTab := NewHarnessTab(theme)
+	harnessTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+
+	libraryTab := NewLibraryTab(theme)
+	libraryTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+
+	configModal := NewConfigModal(theme)
+
+	m := Model{
+		client:              client,
+		opts:                norm,
+		baseCtx:             context.Background(),
+		now:                 time.Now,
+		theme:               theme,
+		width:               DefaultWidth,
+		height:              DefaultHeight,
+		layout:              layout,
+		activeTab:           TabRuns,
+		focus:               FocusList,
+		runsTab:             runsTab,
+		harnessTab:          harnessTab,
+		libraryTab:          libraryTab,
+		configModal:         configModal,
+		spinner:             sp,
+		pendingInitialRunID: norm.InitialRunID,
+		toastDuration:       DefaultToastDuration,
+		// Pre-allocate initial request sequence numbers here because Init has a value receiver.
+		runsSeq:    1,
+		harnessSeq: 1,
+		librarySeq: 1,
+		configSeq:  1,
+	}
+
+	if norm.InitialRunID != "" {
+		m.runDetailSeq = 1
+		m.runsTab.SetLoadingDetail(norm.InitialRunID, true)
+	}
+	return m
+}
+
+// Run validates options and launches the full-screen Bubble Tea v2 dashboard.
+func Run(ctx context.Context, client Client, opts Options) error {
+	if client == nil {
+		return errors.New("tui client must not be nil")
+	}
+	norm := normalizeOptions(opts)
+	if err := api.ValidateDomain(norm.Domain); err != nil {
+		return err
+	}
+	if norm.InitialRunID != "" {
+		if err := api.ValidateRunID(norm.InitialRunID); err != nil {
+			return err
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m := NewModel(client, norm)
+	m.baseCtx = ctx
+	p := tea.NewProgram(m, tea.WithContext(ctx))
+	_, err := p.Run()
+	return err
+}
+
+// Init kicks off initial asynchronous API fetches and requests terminal background color.
+func (m Model) Init() tea.Cmd {
+	if m.client == nil {
+		return tea.RequestBackgroundColor
+	}
+	cmds := []tea.Cmd{
+		tea.RequestBackgroundColor,
+		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
+		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
+		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
+	}
+	if m.opts.InitialRunID != "" && m.runDetailSeq > 0 {
+		cmds = append(
+			cmds,
+			fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.opts.InitialRunID, m.runDetailSeq, m.now),
+		)
+	}
+	return tea.Batch(cmds...)
+}
+
+// Update handles Bubble Tea messages, keybindings, polling, reqSeq guards, and modal workflows.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.layout = ComputeLayout(msg.Width, msg.Height)
+		m.syncTabSizes()
+		return m, nil
+
+	case tea.BackgroundColorMsg:
+		m.applyTheme(render.NewTheme(msg.IsDark()))
+		return m, nil
+
+	case spinner.TickMsg:
+		if !m.spinnerActive || !m.isLive {
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		m.runsTab.SetSpinnerView(m.spinner.View())
+		return m, cmd
+
+	case toastClearMsg:
+		if msg.id == m.toastID {
+			m.toastMsg = ""
+			m.toastIsError = false
+		}
+		return m, nil
+
+	case pollTickMsg:
+		return m.handlePollTick(msg)
+
+	case runsLoadedMsg:
+		return m.handleRunsLoaded(msg)
+
+	case runDetailLoadedMsg:
+		return m.handleRunDetailLoaded(msg)
+
+	case harnessLoadedMsg:
+		return m.handleHarnessLoaded(msg)
+
+	case libraryLoadedMsg:
+		return m.handleLibraryLoaded(msg)
+
+	case configLoadedMsg:
+		return m.handleConfigLoaded(msg)
+
+	case configPatchedMsg:
+		return m.handleConfigPatched(msg)
+
+	case tea.KeyPressMsg:
+		return m.handleKeyPress(msg)
+	}
+
+	if m.configModal.IsOpen() {
+		_, _, cmd := m.configModal.Update(msg)
+		return m, cmd
+	}
+	return m, nil
+}
+
+// View renders the Bubble Tea v2 alternate-screen view.
+func (m Model) View() tea.View {
+	var content string
+	switch {
+	case m.configModal.IsOpen():
+		content = m.configModal.View(m.layout.Width, m.layout.Height)
+	case m.showHelp:
+		content = RenderHelpOverlay(m.layout.Width, m.layout.Height, m.theme)
+	default:
+		header := RenderHeader(m.headerData(), m.layout.Width, m.theme)
+		listRaw, detailRaw := m.renderActiveTabPanes()
+		listPane := RenderPane(listRaw, m.layout.ListWidth, m.layout.ListHeight, m.focus == FocusList, m.theme)
+		detailPane := RenderPane(detailRaw, m.layout.DetailWidth, m.layout.DetailHeight, m.focus == FocusDetail, m.theme)
+		body := RenderMainPanes(m.layout, listPane, detailPane)
+		footer := RenderFooter(FooterData{
+			ActiveTab:    m.activeTab,
+			Focus:        m.focus,
+			ErrorMessage: m.errMsg,
+			ToastMessage: m.toastMsg,
+			ToastIsError: m.toastIsError,
+		}, m.layout.Width, m.theme)
+		content = header + "\n" + body + "\n" + footer
+	}
+
+	v := tea.NewView(content)
+	v.AltScreen = true
+	return v
+}
+
+func (m *Model) applyTheme(theme render.Theme) {
+	m.theme = theme
+	m.spinner.Style = theme.LiveBadge
+	m.runsTab.SetTheme(theme)
+	m.harnessTab.SetTheme(theme)
+	m.libraryTab.SetTheme(theme)
+	m.configModal.SetTheme(theme)
+}
+
+func (m *Model) syncTabSizes() {
+	m.runsTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.harnessTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.libraryTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+}
+
+func (m Model) headerData() HeaderData {
+	eff := m.config.Effective
+	hasCfg := m.hasConfig
+	if !hasCfg {
+		if r, ok := m.runsTab.SelectedRun(); ok && r.EffectiveConfig.SolverModel != "" {
+			eff = r.EffectiveConfig
+			hasCfg = true
+		}
+	}
+	return HeaderData{
+		Domain:          m.opts.Domain,
+		ActiveVersion:   m.harnessTab.ActiveVersion(),
+		EffectiveConfig: eff,
+		HasConfig:       hasCfg,
+		IsLive:          m.isLive,
+		SpinnerView:     m.spinner.View(),
+		PollInterval:    m.opts.PollInterval,
+		LastUpdated:     m.lastUpdated,
+		ActiveTab:       m.activeTab,
+		LibraryCount:    m.libraryTab.Count(),
+	}
+}
+
+func (m *Model) renderActiveTabPanes() (string, string) {
+	switch m.activeTab {
+	case TabHarness:
+		return m.harnessTab.RenderList(m.layout.ListInnerWidth, m.layout.ListInnerHeight),
+			m.harnessTab.RenderDetail()
+	case TabLibrary:
+		return m.libraryTab.RenderList(m.layout.ListInnerWidth, m.layout.ListInnerHeight),
+			m.libraryTab.RenderDetail()
+	default:
+		return m.runsTab.RenderList(m.layout.ListInnerWidth, m.layout.ListInnerHeight),
+			m.runsTab.RenderDetail()
+	}
+}
+
+func (m Model) handlePollTick(msg pollTickMsg) (tea.Model, tea.Cmd) {
+	if msg.token != m.pollToken || !m.isLive || m.client == nil {
+		return m, nil
+	}
+	m.pollScheduled = false
+
+	m.runsSeq++
+	cmds := []tea.Cmd{
+		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
+	}
+	if selID := m.runsTab.SelectedRunID(); selID != "" && m.runsTab.IsSelectedActive() {
+		m.runDetailSeq++
+		cmds = append(
+			cmds,
+			fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
+		)
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.runsSeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		if m.isLive && !m.pollScheduled {
+			m.pollScheduled = true
+			m.pollToken++
+			return m, pollTickCmd(m.opts.PollInterval, m.pollToken)
+		}
+		return m, nil
+	}
+
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+
+	prevActive := m.wasActive
+	nowActive := hasActiveRuns(msg.resp.Runs)
+	m.isLive = nowActive
+	m.wasActive = nowActive
+
+	selID, selChanged := m.runsTab.SetRuns(msg.resp.Runs, m.pendingInitialRunID)
+	if m.pendingInitialRunID != "" && selID == m.pendingInitialRunID {
+		m.pendingInitialRunID = ""
+	}
+
+	var cmds []tea.Cmd
+	transitionedToTerminal := prevActive && !nowActive
+
+	if selID != "" && m.client != nil {
+		needDetail := selChanged ||
+			(!m.runsTab.HasDetail(selID) && !m.runsTab.loadingDetail[selID]) ||
+			transitionedToTerminal
+		if needDetail {
+			m.runDetailSeq++
+			m.runsTab.SetLoadingDetail(selID, true)
+			cmds = append(
+				cmds,
+				fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
+			)
+		}
+	}
+
+	if transitionedToTerminal {
+		// Transitioned from active -> terminal: trigger 1x harness + library refresh, then stop polling (IDLE).
+		m.pollScheduled = false
+		m.pollToken++
+		m.spinnerActive = false
+		if m.client != nil {
+			m.harnessSeq++
+			m.librarySeq++
+			cmds = append(
+				cmds,
+				fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+				fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
+			)
+		}
+	} else if nowActive {
+		if !m.pollScheduled {
+			m.pollScheduled = true
+			m.pollToken++
+			cmds = append(cmds, pollTickCmd(m.opts.PollInterval, m.pollToken))
+		}
+		if !m.spinnerActive {
+			m.spinnerActive = true
+			cmds = append(cmds, m.spinner.Tick)
+		}
+	} else {
+		m.pollScheduled = false
+		m.spinnerActive = false
+	}
+
+	if len(cmds) == 0 {
+		return m, nil
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) handleRunDetailLoaded(msg runDetailLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.runDetailSeq {
+		return m, nil
+	}
+	m.runsTab.SetLoadingDetail(msg.runID, false)
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+	m.runsTab.SetDetail(msg.runID, msg.resp)
+	return m, nil
+}
+
+func (m Model) handleHarnessLoaded(msg harnessLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.harnessSeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+	m.harnessTab.SetData(msg.resp)
+	return m, nil
+}
+
+func (m Model) handleLibraryLoaded(msg libraryLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.librarySeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+	m.libraryTab.SetEntries(msg.resp.Entries)
+	return m, nil
+}
+
+func (m Model) handleConfigLoaded(msg configLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.configSeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+	m.config = msg.resp
+	m.hasConfig = true
+	return m, nil
+}
+
+func (m Model) handleConfigPatched(msg configPatchedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.configPatchSeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		if m.configModal.IsOpen() {
+			m.configModal.SetError(msg.err.Error())
+		}
+		return m, nil
+	}
+
+	m.errMsg = ""
+	m.lastUpdated = msg.loadedAt
+	m.config = msg.resp
+	m.hasConfig = true
+	m.configModal.Close()
+
+	m.toastID++
+	m.toastIsError = false
+	m.toastMsg = fmt.Sprintf(
+		"Config updated: S:%s I:%s T:%d",
+		msg.resp.Effective.SolverModel,
+		msg.resp.Effective.ImproverModel,
+		msg.resp.Effective.MaxToolTurns,
+	)
+	return m, clearToastCmd(m.toastID, m.toastDuration)
+}
+
+func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	keyStr := msg.String()
+	if keyStr == "ctrl+c" {
+		return m, tea.Quit
+	}
+
+	if m.configModal.IsOpen() {
+		action, req, cmd := m.configModal.Update(msg)
+		switch action {
+		case ConfigModalSubmit:
+			if m.client == nil {
+				m.configModal.SetError("API client is not configured")
+				return m, nil
+			}
+			m.configPatchSeq++
+			return m, patchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, req, m.configPatchSeq, m.now)
+		case ConfigModalCancel:
+			return m, nil
+		default:
+			return m, cmd
+		}
+	}
+
+	if m.showHelp {
+		switch keyStr {
+		case "?", "esc":
+			m.showHelp = false
+		case "q":
+			return m, tea.Quit
+		}
+		return m, nil
+	}
+
+	switch keyStr {
+	case "q":
+		return m, tea.Quit
+
+	case "?":
+		m.showHelp = true
+		return m, nil
+
+	case "1":
+		m.activeTab = TabRuns
+		m.focus = FocusList
+		return m, nil
+
+	case "2":
+		m.activeTab = TabHarness
+		m.focus = FocusList
+		return m, nil
+
+	case "3":
+		m.activeTab = TabLibrary
+		m.focus = FocusList
+		return m, nil
+
+	case "tab":
+		if m.focus == FocusList {
+			m.focus = FocusDetail
+		} else {
+			m.focus = FocusList
+		}
+		return m, nil
+
+	case "m":
+		return m, m.configModal.Open(m.config, m.hasConfig)
+
+	case "r":
+		return m.triggerManualRefresh()
+
+	case "[", "h":
+		m.switchSubTab(-1)
+		return m, nil
+
+	case "]", "l":
+		m.switchSubTab(1)
+		return m, nil
+
+	case "j", "down":
+		return m.handleVerticalNav(1)
+
+	case "k", "up":
+		return m.handleVerticalNav(-1)
+
+	case "pgup":
+		m.scrollActiveViewportPage(-1)
+		return m, nil
+
+	case "pgdown", "space":
+		m.scrollActiveViewportPage(1)
+		return m, nil
+
+	case "ctrl+u":
+		m.scrollActiveViewportHalfPage(-1)
+		return m, nil
+
+	case "ctrl+d":
+		m.scrollActiveViewportHalfPage(1)
+		return m, nil
+
+	case "enter":
+		return m.handleEnter()
+	}
+
+	return m, nil
+}
+
+func (m Model) triggerManualRefresh() (tea.Model, tea.Cmd) {
+	if m.client == nil {
+		return m, nil
+	}
+	m.errMsg = ""
+	m.runsSeq++
+	m.harnessSeq++
+	m.librarySeq++
+	m.configSeq++
+
+	cmds := []tea.Cmd{
+		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
+		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
+		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
+	}
+	if selID := m.runsTab.SelectedRunID(); selID != "" {
+		m.runDetailSeq++
+		m.runsTab.SetLoadingDetail(selID, true)
+		cmds = append(
+			cmds,
+			fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
+		)
+	}
+	m.toastID++
+	m.toastIsError = false
+	m.toastMsg = "Refreshing..."
+	refreshToastDur := minDuration(m.toastDuration, 2*time.Second)
+	cmds = append(cmds, clearToastCmd(m.toastID, refreshToastDur))
+	return m, tea.Batch(cmds...)
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (m *Model) switchSubTab(delta int) {
+	switch m.activeTab {
+	case TabRuns:
+		if delta < 0 {
+			m.runsTab.PrevSubTab()
+		} else {
+			m.runsTab.NextSubTab()
+		}
+	case TabHarness:
+		if delta < 0 {
+			m.harnessTab.PrevSubTab()
+		} else {
+			m.harnessTab.NextSubTab()
+		}
+	}
+}
+
+func (m Model) handleVerticalNav(delta int) (tea.Model, tea.Cmd) {
+	if m.focus == FocusDetail {
+		switch m.activeTab {
+		case TabRuns:
+			m.runsTab.ScrollLines(delta)
+		case TabHarness:
+			m.harnessTab.ScrollLines(delta)
+		case TabLibrary:
+			m.libraryTab.ScrollLines(delta)
+		}
+		return m, nil
+	}
+
+	switch m.activeTab {
+	case TabRuns:
+		selID, changed := m.runsTab.MoveSelection(delta)
+		if changed && selID != "" && m.client != nil {
+			m.runDetailSeq++
+			m.runsTab.SetLoadingDetail(selID, true)
+			return m, fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now)
+		}
+	case TabHarness:
+		m.harnessTab.MoveSelection(delta)
+	case TabLibrary:
+		m.libraryTab.MoveSelection(delta)
+	}
+	return m, nil
+}
+
+func (m *Model) scrollActiveViewportPage(dir int) {
+	switch m.activeTab {
+	case TabRuns:
+		if dir < 0 {
+			m.runsTab.PageUp()
+		} else {
+			m.runsTab.PageDown()
+		}
+	case TabHarness:
+		if dir < 0 {
+			m.harnessTab.PageUp()
+		} else {
+			m.harnessTab.PageDown()
+		}
+	case TabLibrary:
+		if dir < 0 {
+			m.libraryTab.PageUp()
+		} else {
+			m.libraryTab.PageDown()
+		}
+	}
+}
+
+func (m *Model) scrollActiveViewportHalfPage(dir int) {
+	switch m.activeTab {
+	case TabRuns:
+		if dir < 0 {
+			m.runsTab.HalfPageUp()
+		} else {
+			m.runsTab.HalfPageDown()
+		}
+	case TabHarness:
+		if dir < 0 {
+			m.harnessTab.HalfPageUp()
+		} else {
+			m.harnessTab.HalfPageDown()
+		}
+	case TabLibrary:
+		if dir < 0 {
+			m.libraryTab.HalfPageUp()
+		} else {
+			m.libraryTab.HalfPageDown()
+		}
+	}
+}
+
+func (m Model) handleEnter() (tea.Model, tea.Cmd) {
+	m.focus = FocusDetail
+	if m.activeTab == TabRuns && m.client != nil {
+		if selID := m.runsTab.SelectedRunID(); selID != "" {
+			m.runDetailSeq++
+			m.runsTab.SetLoadingDetail(selID, true)
+			return m, fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now)
+		}
+	}
+	return m, nil
+}
+
+func hasActiveRuns(runs []api.RunSummary) bool {
+	for _, r := range runs {
+		if r.Status == api.RunStatusRunning || r.Status == api.RunStatusQueued {
+			return true
+		}
+	}
+	return false
+}

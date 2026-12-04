@@ -1,0 +1,773 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
+	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
+)
+
+// JSONPayload restricts WriteJSON to known Workers API response DTOs without using empty interfaces.
+type JSONPayload interface {
+	api.EnqueueTaskResponse |
+		api.RunListResponse |
+		api.RunDetailResponse |
+		api.HarnessResponse |
+		api.LibraryResponse |
+		api.DomainConfigResponse
+}
+
+// WriteJSON encodes value as indented JSON to w without HTML escaping.
+func WriteJSON[T JSONPayload](w io.Writer, value T) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err != nil {
+		return fmt.Errorf("encode JSON output: %w", err)
+	}
+	return nil
+}
+
+// FormatEnqueueResponse renders a concise summary of a newly enqueued task run.
+func FormatEnqueueResponse(w io.Writer, resp api.EnqueueTaskResponse, theme render.Theme) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s\n", theme.Title.Render("Enqueued Run:"), resp.RunID)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Domain:", resp.Domain)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Task ID:", resp.TaskID)
+	fmt.Fprintf(&buf, "  %-16s %s (queue position: %d)\n", "Status:", render.RenderStatusBadge(resp.Status, theme), resp.QueuePosition)
+	fmt.Fprintf(
+		&buf,
+		"  %-16s solver=%s  improver=%s  maxToolTurns=%d\n",
+		"Effective:",
+		resp.EffectiveConfig.SolverModel,
+		resp.EffectiveConfig.ImproverModel,
+		resp.EffectiveConfig.MaxToolTurns,
+	)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Created:", render.FormatTimestamp(resp.CreatedAt))
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatRunList renders runs in a tabular overview matching Issue #6 Section 2.
+func FormatRunList(w io.Writer, resp api.RunListResponse, theme render.Theme) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s (%d runs)\n", theme.Title.Render("Runs:"), resp.Domain, resp.Count)
+	if len(resp.Runs) == 0 {
+		fmt.Fprintln(&buf, theme.Muted.Render("No runs found."))
+		_, err := w.Write(buf.Bytes())
+		return err
+	}
+
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "RUN ID\tTASK\tSTATUS\tSTEP\tDECISION\tVER\tMODELS\tCACHE%\tCREATED")
+	for _, run := range resp.Runs {
+		cachePct := "-"
+		if run.TokenUsage != nil {
+			cachePct = render.FormatPercentCompact(run.TokenUsage.CacheHitRate)
+		}
+		models := fmt.Sprintf("%s/%s", run.EffectiveConfig.SolverModel, run.EffectiveConfig.ImproverModel)
+		fmt.Fprintf(
+			tw,
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			run.RunID,
+			render.Truncate(run.TaskID, 24),
+			run.Status,
+			derefString(run.CurrentStep, "-"),
+			formatRunDecisionColumn(run.Decision, run.ComposeDecision),
+			formatVersionTransition(run.BaseHarnessVersion, run.FinalHarnessVersion),
+			models,
+			cachePct,
+			render.FormatTimestampShort(run.Timestamps.CreatedAt),
+		)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatRunDetail renders a full run summary, 6-step overview, cache/token breakdown,
+// deliverable summary, reflection, and optional decoded step payloads.
+func FormatRunDetail(w io.Writer, detail api.RunDetailResponse, showSteps bool, theme render.Theme) error {
+	var buf bytes.Buffer
+
+	fmt.Fprintf(&buf, "%s %s\n", theme.Title.Render("Run:"), detail.RunID)
+	fmt.Fprintf(&buf, "  %-18s %s\n", "Domain:", detail.Domain)
+	fmt.Fprintf(&buf, "  %-18s %s\n", "Task ID:", detail.TaskID)
+	fmt.Fprintf(&buf, "  %-18s %s  (step: %s)\n", "Status:", render.RenderStatusBadge(detail.Status, theme), derefString(detail.CurrentStep, "-"))
+	fmt.Fprintf(
+		&buf,
+		"  %-18s %s  compose=%s  decision=%s  adopted=%t\n",
+		"Harness / Outcome:",
+		formatVersionTransition(detail.BaseHarnessVersion, detail.FinalHarnessVersion),
+		derefString(detail.ComposeDecision, "-"),
+		render.RenderDecisionBadge(derefString(detail.Decision, ""), theme),
+		detail.Adopted,
+	)
+	fmt.Fprintf(&buf, "  %-18s %s\n", "Library Action:", derefString(detail.LibraryAction, "-"))
+	fmt.Fprintf(
+		&buf,
+		"  %-18s solver=%s  improver=%s  maxToolTurns=%d\n",
+		"Effective Models:",
+		detail.EffectiveConfig.SolverModel,
+		detail.EffectiveConfig.ImproverModel,
+		detail.EffectiveConfig.MaxToolTurns,
+	)
+	fmt.Fprintf(
+		&buf,
+		"  %-18s created=%s  started=%s  completed=%s\n",
+		"Timestamps:",
+		render.FormatTimestamp(detail.Timestamps.CreatedAt),
+		formatOptionalTimestamp(detail.Timestamps.StartedAt),
+		formatOptionalTimestamp(detail.Timestamps.CompletedAt),
+	)
+	if detail.Error != nil && strings.TrimSpace(*detail.Error) != "" {
+		fmt.Fprintf(&buf, "  %-18s %s\n", "Error:", theme.Error.Render(*detail.Error))
+	}
+
+	fmt.Fprintf(&buf, "\n%s\n  %s\n", theme.SectionTitle.Render("Workflow Steps"), formatSixStepOverview(detail, theme))
+
+	if detail.TokenUsage != nil {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Token Usage & Prompt Cache"))
+		writeTokenUsageSection(&buf, *detail.TokenUsage, theme)
+	}
+
+	if detail.Deliverable != nil {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Deliverable"))
+		writeDeliverableSummary(&buf, *detail.Deliverable, theme)
+	}
+
+	if detail.Reflection != nil {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Reflection"))
+		writeReflectionSummary(&buf, *detail.Reflection, theme)
+	}
+
+	if showSteps {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render(fmt.Sprintf("Step Details (%d)", len(detail.Steps))))
+		if len(detail.Steps) == 0 {
+			fmt.Fprintln(&buf, "  "+theme.Muted.Render("No step payloads recorded yet."))
+		} else {
+			for _, step := range detail.Steps {
+				writeStepRecord(&buf, step, theme)
+			}
+		}
+	}
+
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+type harnessDiffTarget struct {
+	Version int
+	Edits   []api.HarnessEdit
+	EditsMd string
+}
+
+func findHarnessDiffTarget(resp api.HarnessResponse, version int) (harnessDiffTarget, bool) {
+	for _, v := range resp.Versions {
+		if v.Version == version {
+			return harnessDiffTarget{
+				Version: v.Version,
+				Edits:   v.Edits,
+				EditsMd: v.EditsMd,
+			}, true
+		}
+	}
+	if resp.Current.Version == version {
+		return harnessDiffTarget{
+			Version: resp.Current.Version,
+			Edits:   resp.Current.Edits,
+			EditsMd: resp.Current.EditsMd,
+		}, true
+	}
+	return harnessDiffTarget{}, false
+}
+
+// FormatHarness renders the active harness summary, version history table, and colored editsMd diff.
+func FormatHarness(
+	w io.Writer,
+	resp api.HarnessResponse,
+	diffVersion int,
+	diffSelected bool,
+	includeHarness bool,
+	theme render.Theme,
+) error {
+	var buf bytes.Buffer
+
+	cur := resp.Current
+	fmt.Fprintf(&buf, "%s %s (active v%d, %d total versions)\n", theme.Title.Render("Harness:"), resp.Domain, cur.Version, resp.TotalVersions)
+	fmt.Fprintf(
+		&buf,
+		"  parent=%s  sourceRun=%s  created=%s\n",
+		formatVersionPtr(cur.ParentVersion),
+		derefString(cur.SourceRunID, "-"),
+		render.FormatTimestamp(cur.CreatedAt),
+	)
+
+	sysChars := len([]rune(cur.Harness.System))
+	fmt.Fprintf(
+		&buf,
+		"\n%s (%s / %s chars)\n",
+		theme.SectionTitle.Render("System Prompt"),
+		render.FormatInt(sysChars),
+		render.FormatInt(api.MaxSystemChars),
+	)
+	if strings.TrimSpace(cur.Harness.System) == "" {
+		fmt.Fprintln(&buf, "  "+theme.Muted.Render("(empty)"))
+	} else {
+		for _, line := range strings.Split(strings.TrimRight(cur.Harness.System, "\n"), "\n") {
+			fmt.Fprintf(&buf, "  %s\n", line)
+		}
+	}
+
+	skillNames := make([]string, 0, len(cur.Harness.Skills))
+	skillsTotalChars := 0
+	for name, sk := range cur.Harness.Skills {
+		skillNames = append(skillNames, name)
+		skillsTotalChars += len([]rune(sk.Description)) + len([]rune(sk.Body))
+	}
+	sort.Strings(skillNames)
+	fmt.Fprintf(
+		&buf,
+		"\n%s (%d skills, %s / %s chars)\n",
+		theme.SectionTitle.Render("Skills"),
+		len(skillNames),
+		render.FormatInt(skillsTotalChars),
+		render.FormatInt(api.MaxSkillsTotalChars),
+	)
+	if len(skillNames) == 0 {
+		fmt.Fprintln(&buf, "  "+theme.Muted.Render("(none)"))
+	} else {
+		for _, name := range skillNames {
+			sk := cur.Harness.Skills[name]
+			bodyChars := len([]rune(sk.Body))
+			fmt.Fprintf(&buf, "  - %s (%s chars): %s\n", name, render.FormatInt(bodyChars), render.SingleLine(sk.Description))
+			if includeHarness && strings.TrimSpace(sk.Body) != "" {
+				for _, line := range strings.Split(strings.TrimRight(sk.Body, "\n"), "\n") {
+					fmt.Fprintf(&buf, "      %s\n", line)
+				}
+			}
+		}
+	}
+
+	fmt.Fprintf(&buf, "\n%s (%d hooks)\n", theme.SectionTitle.Render("Hooks"), len(cur.Harness.Hooks))
+	if len(cur.Harness.Hooks) == 0 {
+		fmt.Fprintln(&buf, "  "+theme.Muted.Render("(none)"))
+	} else {
+		for _, hook := range cur.Harness.Hooks {
+			fmt.Fprintf(&buf, "  - %s\n", formatHookSummary(hook))
+		}
+	}
+
+	fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Version History"))
+	if len(resp.Versions) == 0 {
+		fmt.Fprintln(&buf, "  "+theme.Muted.Render("No version history available."))
+	} else {
+		tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+		if includeHarness {
+			fmt.Fprintln(tw, "VERSION\tACTIVE\tPARENT\tCHANGES\tSOURCE RUN\tHARNESS\tCREATED")
+		} else {
+			fmt.Fprintln(tw, "VERSION\tACTIVE\tPARENT\tCHANGES\tSOURCE RUN\tCREATED")
+		}
+		for _, v := range resp.Versions {
+			activeMark := ""
+			if v.IsActive {
+				activeMark = "active"
+			}
+			if includeHarness {
+				harnessSummary := "-"
+				if v.Harness != nil {
+					harnessSummary = fmt.Sprintf(
+						"sys:%d skills:%d hooks:%d",
+						len([]rune(v.Harness.System)),
+						len(v.Harness.Skills),
+						len(v.Harness.Hooks),
+					)
+				}
+				fmt.Fprintf(
+					tw,
+					"v%d\t%s\t%s\t%d\t%s\t%s\t%s\n",
+					v.Version,
+					activeMark,
+					formatVersionPtr(v.ParentVersion),
+					len(v.Edits),
+					derefString(v.SourceRunID, "-"),
+					harnessSummary,
+					render.FormatTimestampShort(v.CreatedAt),
+				)
+			} else {
+				fmt.Fprintf(
+					tw,
+					"v%d\t%s\t%s\t%d\t%s\t%s\n",
+					v.Version,
+					activeMark,
+					formatVersionPtr(v.ParentVersion),
+					len(v.Edits),
+					derefString(v.SourceRunID, "-"),
+					render.FormatTimestampShort(v.CreatedAt),
+				)
+			}
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	target := harnessDiffTarget{
+		Version: cur.Version,
+		Edits:   cur.Edits,
+		EditsMd: cur.EditsMd,
+	}
+	if diffSelected {
+		if found, ok := findHarnessDiffTarget(resp, diffVersion); ok {
+			target = found
+		}
+	}
+
+	fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render(fmt.Sprintf("Diff (v%d)", target.Version)))
+	if len(target.Edits) > 0 {
+		for _, ed := range target.Edits {
+			fmt.Fprintf(&buf, "  [%s] %s: %s\n", ed.Kind, ed.ChangeID, ed.Summary)
+		}
+		fmt.Fprintln(&buf)
+	}
+	fmt.Fprintln(&buf, render.RenderDiff(target.EditsMd, theme))
+
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatLibrary renders accumulated reflection lessons with confidence badges and version transitions.
+func FormatLibrary(w io.Writer, resp api.LibraryResponse, theme render.Theme) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s (%d entries)\n", theme.Title.Render("Library:"), resp.Domain, resp.Count)
+	if len(resp.Entries) == 0 {
+		fmt.Fprintln(&buf, theme.Muted.Render("No library entries found."))
+		_, err := w.Write(buf.Bytes())
+		return err
+	}
+
+	for i, entry := range resp.Entries {
+		if i > 0 {
+			fmt.Fprintln(&buf)
+		}
+		transition := formatLibraryTransition(entry.HarnessVersionBefore, entry.HarnessVersionAfter)
+		fmt.Fprintf(
+			&buf,
+			"[%s] %s  %s  source=%s  created=%s\n",
+			render.RenderConfidenceBadge(entry.Confidence, theme),
+			transition,
+			entry.EntryID,
+			entry.SourceRunID,
+			render.FormatTimestamp(entry.CreatedAt),
+		)
+		fmt.Fprintf(&buf, "  Cue:      %s\n", entry.Cue)
+		fmt.Fprintf(&buf, "  Lesson:   %s\n", entry.Lesson)
+		fmt.Fprintf(&buf, "  Evidence: %s\n", entry.Evidence)
+	}
+
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatDomainConfig renders overrides, defaults, and effective config in a table.
+func FormatDomainConfig(w io.Writer, resp api.DomainConfigResponse, theme render.Theme) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(
+		&buf,
+		"%s %s  (updated: %s)\n",
+		theme.Title.Render("Domain Config:"),
+		resp.Domain,
+		formatOptionalTimestamp(resp.UpdatedAt),
+	)
+
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "KEY\tOVERRIDE\tDEFAULT\tEFFECTIVE")
+	fmt.Fprintf(
+		tw,
+		"solverModel\t%s\t%s\t%s\n",
+		derefString(resp.Overrides.SolverModel, "-"),
+		resp.Defaults.SolverModel,
+		resp.Effective.SolverModel,
+	)
+	fmt.Fprintf(
+		tw,
+		"improverModel\t%s\t%s\t%s\n",
+		derefString(resp.Overrides.ImproverModel, "-"),
+		resp.Defaults.ImproverModel,
+		resp.Effective.ImproverModel,
+	)
+	fmt.Fprintf(
+		tw,
+		"maxToolTurns\t%s\t%s\t%s\n",
+		derefInt(resp.Overrides.MaxToolTurns, "-"),
+		strconv.Itoa(resp.Defaults.MaxToolTurns),
+		strconv.Itoa(resp.Effective.MaxToolTurns),
+	)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+var workflowPhases = []string{
+	api.PhaseBaseRollout,
+	api.PhasePropose,
+	api.PhaseProbe,
+	api.PhaseCompose,
+	api.PhaseFinalRollout,
+	api.PhaseReflect,
+}
+
+func formatSixStepOverview(detail api.RunDetailResponse, theme render.Theme) string {
+	curStep := derefString(detail.CurrentStep, "")
+	curIdx := phaseIndex(curStep)
+	keepBase := detail.ComposeDecision != nil && *detail.ComposeDecision == api.ComposeDecisionKeepBase
+
+	parts := make([]string, 0, len(workflowPhases))
+	for i, phase := range workflowPhases {
+		label := phase
+		if phase == api.PhaseCompose && detail.ComposeDecision != nil && *detail.ComposeDecision != "" {
+			label = fmt.Sprintf("%s:%s", phase, *detail.ComposeDecision)
+		}
+
+		switch {
+		case keepBase && (phase == api.PhaseFinalRollout || phase == api.PhaseReflect):
+			parts = append(parts, theme.StepSkipped.Render(fmt.Sprintf("[– %s]", phase)))
+		case detail.Status == api.RunStatusCompleted:
+			parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+		case detail.Status == api.RunStatusFailed:
+			if curIdx >= 0 && i < curIdx {
+				parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+			} else if curIdx >= 0 && i == curIdx {
+				parts = append(parts, theme.StepFailed.Render(fmt.Sprintf("[✗ %s]", label)))
+			} else {
+				parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
+			}
+		case detail.Status == api.RunStatusRunning:
+			if curIdx >= 0 && i < curIdx {
+				parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+			} else if curIdx >= 0 && i == curIdx {
+				parts = append(parts, theme.StepActive.Render(fmt.Sprintf("[● %s]", label)))
+			} else {
+				parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
+			}
+		default:
+			parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
+		}
+	}
+	return strings.Join(parts, " -> ")
+}
+
+func phaseIndex(step string) int {
+	switch step {
+	case api.PhaseBaseRollout:
+		return 0
+	case api.PhasePropose, api.StepProposeINV, api.StepProposeDOM:
+		return 1
+	case api.PhaseProbe, api.StepProbeINV, api.StepProbeDOM:
+		return 2
+	case api.PhaseCompose:
+		return 3
+	case api.PhaseFinalRollout:
+		return 4
+	case api.PhaseReflect:
+		return 5
+	default:
+		return -1
+	}
+}
+
+func writeTokenUsageSection(buf *bytes.Buffer, usage api.RunTokenUsage, theme render.Theme) {
+	fmt.Fprintf(
+		buf,
+		"  Cache Hit: %s\n",
+		render.RenderCacheGauge(usage.CacheHitRate, render.DefaultCacheBarWidth, theme),
+	)
+	fmt.Fprintf(buf, "  Total:     %s\n", formatTokenSummaryLine(usage.TokenUsageSummary))
+	if usage.Solver != nil {
+		fmt.Fprintf(buf, "  Solver:    %s\n", formatTokenSummaryLine(*usage.Solver))
+	}
+	if usage.Improver != nil {
+		fmt.Fprintf(buf, "  Improver:  %s\n", formatTokenSummaryLine(*usage.Improver))
+	}
+}
+
+func formatTokenSummaryLine(s api.TokenUsageSummary) string {
+	return fmt.Sprintf(
+		"cache=%s  prompt=%s (cached=%s uncached=%s)  output=%s  thought=%s  total=%s  calls=%d/%d",
+		render.FormatPercent(s.CacheHitRate),
+		render.FormatInt(s.PromptTokens),
+		render.FormatInt(s.CachedContentTokens),
+		render.FormatInt(s.UncachedPromptTokens),
+		render.FormatInt(s.OutputTokens),
+		render.FormatInt(s.ThoughtTokens),
+		render.FormatInt(s.TotalTokens),
+		s.CacheHitCalls,
+		s.LLMCalls,
+	)
+}
+
+func writeDeliverableSummary(buf *bytes.Buffer, d api.RolloutResult, theme render.Theme) {
+	fmt.Fprintf(buf, "  Status:     %s (submitted=%t)\n", d.Status, d.Submitted)
+	fmt.Fprintf(
+		buf,
+		"  Metrics:    turns=%d  toolCalls=%d  toolErrors=%d  hookBlocks=%d  compactions=%d\n",
+		d.Metrics.Turns,
+		d.Metrics.ToolCalls,
+		d.Metrics.ToolErrors,
+		d.Metrics.HookBlocks,
+		d.Metrics.CompactionCount,
+	)
+	if len(d.Metrics.LoadedSkills) > 0 {
+		fmt.Fprintf(buf, "  Skills:     %s\n", strings.Join(d.Metrics.LoadedSkills, ", "))
+	}
+	if d.FinalSummary != nil && strings.TrimSpace(*d.FinalSummary) != "" {
+		fmt.Fprintf(buf, "  Summary:    %s\n", render.SingleLine(*d.FinalSummary))
+	}
+	if len(d.Artifacts) > 0 {
+		names := make([]string, 0, len(d.Artifacts))
+		for name := range d.Artifacts {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		entries := make([]string, 0, len(names))
+		for _, name := range names {
+			chars := len([]rune(d.Artifacts[name]))
+			if meta, ok := d.ArtifactMetadata[name]; ok {
+				chars = meta.Chars
+			}
+			entries = append(entries, fmt.Sprintf("%s (%s chars)", name, render.FormatInt(chars)))
+		}
+		fmt.Fprintf(buf, "  Artifacts:  %s\n", strings.Join(entries, ", "))
+	} else {
+		fmt.Fprintf(buf, "  Artifacts:  %s\n", theme.Muted.Render("(none)"))
+	}
+}
+
+func writeReflectionSummary(buf *bytes.Buffer, ref api.ReflectOutput, theme render.Theme) {
+	fmt.Fprintf(buf, "  Adopt:      %t  libraryAction=%s\n", ref.AdoptCandidate, ref.LibraryAction)
+	if strings.TrimSpace(ref.AdoptReasoning) != "" {
+		fmt.Fprintf(buf, "  Reasoning:  %s\n", render.SingleLine(ref.AdoptReasoning))
+	}
+	if len(ref.Attributions) > 0 {
+		fmt.Fprintln(buf, "  Attributions:")
+		for _, attr := range ref.Attributions {
+			fmt.Fprintf(
+				buf,
+				"    - %s [%s]: %s\n",
+				attr.ChangeID,
+				render.RenderVerdictBadge(attr.Verdict, theme),
+				render.SingleLine(attr.Observation),
+			)
+		}
+	}
+	if ref.LibraryEntry != nil {
+		fmt.Fprintf(
+			buf,
+			"  Lesson:     [%s] cue=%s | lesson=%s\n",
+			render.RenderConfidenceBadge(ref.LibraryEntry.Confidence, theme),
+			render.SingleLine(ref.LibraryEntry.Cue),
+			render.SingleLine(ref.LibraryEntry.Lesson),
+		)
+	}
+}
+
+func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.Theme) {
+	fmt.Fprintf(
+		buf,
+		"\n  %s %s\n",
+		theme.Accent.Render("["+step.StepName+"]"),
+		theme.Muted.Render(render.FormatTimestamp(step.CreatedAt)),
+	)
+
+	switch step.StepName {
+	case api.StepBaseRollout, api.StepProbeINV, api.StepProbeDOM, api.StepFinalRollout:
+		rollout, err := api.DecodeRollout(step.Payload)
+		if err != nil {
+			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(
+			buf,
+			"    status=%s submitted=%t turns=%d toolCalls=%d toolErrors=%d hookBlocks=%d compactions=%d cache=%s\n",
+			rollout.Status,
+			rollout.Submitted,
+			rollout.Metrics.Turns,
+			rollout.Metrics.ToolCalls,
+			rollout.Metrics.ToolErrors,
+			rollout.Metrics.HookBlocks,
+			rollout.Metrics.CompactionCount,
+			render.RenderCacheGauge(rollout.Metrics.TokenUsage.CacheHitRate, render.DefaultCacheBarWidth, theme),
+		)
+		if rollout.FinalSummary != nil && strings.TrimSpace(*rollout.FinalSummary) != "" {
+			fmt.Fprintf(buf, "    summary: %s\n", render.SingleLine(*rollout.FinalSummary))
+		}
+		if strings.TrimSpace(rollout.Trajectory) != "" {
+			fmt.Fprintln(buf, "    trajectory:")
+			writeIndented(buf, render.RenderTrajectory(rollout.Trajectory, theme), "      ")
+		}
+
+	case api.StepProposeINV, api.StepProposeDOM:
+		propose, err := api.DecodePropose(step.Payload)
+		if err != nil {
+			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(
+			buf,
+			"    role=%s attempts=%d fallback=%t changes=%d cache=%s\n",
+			propose.Role,
+			propose.Attempts,
+			propose.FallbackUsed,
+			len(propose.Diff.Changes),
+			render.FormatPercent(propose.TokenUsage.CacheHitRate),
+		)
+		if strings.TrimSpace(propose.Hypothesis) != "" {
+			fmt.Fprintf(buf, "    hypothesis: %s\n", render.SingleLine(propose.Hypothesis))
+		}
+		writeIndented(buf, render.RenderDiff(propose.Diff.EditsMd, theme), "    ")
+
+	case api.StepCompose:
+		compose, err := api.DecodeCompose(step.Payload)
+		if err != nil {
+			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(
+			buf,
+			"    decision=%s skippedLlm=%t attempts=%d fallback=%t cache=%s\n",
+			render.RenderDecisionBadge(compose.Decision, theme),
+			compose.SkippedLLM,
+			compose.Attempts,
+			compose.FallbackUsed,
+			render.FormatPercent(compose.TokenUsage.CacheHitRate),
+		)
+		if strings.TrimSpace(compose.Reasoning) != "" {
+			fmt.Fprintf(buf, "    reasoning: %s\n", render.SingleLine(compose.Reasoning))
+		}
+		writeIndented(buf, render.RenderDiff(compose.Diff.EditsMd, theme), "    ")
+
+	case api.StepReflect:
+		ref, err := api.DecodeReflect(step.Payload)
+		if err != nil {
+			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(
+			buf,
+			"    decision=%s adopted=%t libraryAction=%s attempts=%d fallback=%t cache=%s\n",
+			render.RenderDecisionBadge(ref.Decision, theme),
+			ref.Adopted,
+			ref.EffectiveLibraryAction,
+			ref.Attempts,
+			ref.FallbackUsed,
+			render.FormatPercent(ref.TokenUsage.CacheHitRate),
+		)
+		if len(ref.GuardReasons) > 0 {
+			fmt.Fprintf(buf, "    guards: %s\n", strings.Join(ref.GuardReasons, "; "))
+		}
+		if ref.Reflection != nil {
+			writeReflectionSummary(buf, *ref.Reflection, theme)
+		}
+
+	default:
+		fmt.Fprintf(buf, "    %s\n", theme.Muted.Render(fmt.Sprintf("unrecognized step %q (%d bytes)", step.StepName, len(step.Payload))))
+	}
+}
+
+func writeIndented(buf *bytes.Buffer, text string, indent string) {
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		fmt.Fprintf(buf, "%s%s\n", indent, line)
+	}
+}
+
+func formatHookSummary(hook api.HarnessHook) string {
+	parts := []string{fmt.Sprintf("%s (%s)", hook.ID, hook.Event)}
+	if len(hook.RequireToolCalled) > 0 {
+		parts = append(parts, "requireTools=["+strings.Join(hook.RequireToolCalled, ",")+"]")
+	}
+	if len(hook.RequireArtifactNames) > 0 {
+		parts = append(parts, "requireArtifacts=["+strings.Join(hook.RequireArtifactNames, ",")+"]")
+	}
+	if hook.RequireJSONKeys != nil {
+		parts = append(parts, fmt.Sprintf("requireJsonKeys(%s)=[%s]", hook.RequireJSONKeys.Artifact, strings.Join(hook.RequireJSONKeys.Keys, ",")))
+	}
+	if hook.ToolName != "" {
+		parts = append(parts, "tool="+hook.ToolName)
+	}
+	if hook.MatchErrorRegex != "" {
+		parts = append(parts, "matchError=/"+hook.MatchErrorRegex+"/")
+	}
+	if hook.BlockReason != "" {
+		parts = append(parts, "block="+render.SingleLine(hook.BlockReason))
+	}
+	if hook.AppendHint != "" {
+		parts = append(parts, "hint="+render.SingleLine(hook.AppendHint))
+	}
+	return strings.Join(parts, "  ")
+}
+
+func formatRunDecisionColumn(decision *string, composeDecision *string) string {
+	if decision != nil && strings.TrimSpace(*decision) != "" {
+		return strings.ToUpper(strings.TrimSpace(*decision))
+	}
+	if composeDecision != nil && strings.TrimSpace(*composeDecision) != "" {
+		return strings.ToUpper(strings.TrimSpace(*composeDecision))
+	}
+	return "-"
+}
+
+func formatVersionTransition(base *int, final *int) string {
+	if base == nil {
+		return "-"
+	}
+	if final == nil {
+		return fmt.Sprintf("v%d->-", *base)
+	}
+	return fmt.Sprintf("v%d->v%d", *base, *final)
+}
+
+func formatLibraryTransition(before int, after *int) string {
+	if after == nil {
+		return fmt.Sprintf("v%d->x", before)
+	}
+	return fmt.Sprintf("v%d->v%d", before, *after)
+}
+
+func formatVersionPtr(v *int) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("v%d", *v)
+}
+
+func formatOptionalTimestamp(ts *string) string {
+	if ts == nil {
+		return "-"
+	}
+	return render.FormatTimestamp(*ts)
+}
+
+func derefString(p *string, fallback string) string {
+	if p == nil || strings.TrimSpace(*p) == "" {
+		return fallback
+	}
+	return *p
+}
+
+func derefInt(p *int, fallback string) string {
+	if p == nil {
+		return fallback
+	}
+	return strconv.Itoa(*p)
+}
