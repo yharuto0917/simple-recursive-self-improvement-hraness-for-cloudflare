@@ -2,6 +2,7 @@ import {
   env,
   evictDurableObject,
   introspectWorkflow,
+  runDurableObjectAlarm,
   runInDurableObject,
   SELF,
 } from "cloudflare:test";
@@ -10,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import type {
   CommitRunResultPayload,
   DomainConfigResponse,
+  DomainHarnessAgent,
   EnqueueTaskResponse,
   GetHarnessResponse,
   GetLibraryResponse,
@@ -140,6 +142,115 @@ async function waitForRunTerminal(
   throw new Error(
     `Timed out waiting for run "${runId}" in domain "${domain}" to reach terminal state (last status: ${lastRun?.status ?? "none"}).`,
   );
+}
+
+interface ScheduleSnapshot {
+  readonly id: string;
+  readonly callback: string;
+  readonly payload: unknown;
+}
+
+interface RawRunRow {
+  readonly run_id: string;
+  readonly status: string;
+  readonly workflow_id: string | null;
+  readonly base_harness_version: number | null;
+  readonly started_at: string | null;
+  readonly lease_expires_at: number | null;
+  readonly dispatch_attempts: number;
+  readonly error_message: string | null;
+  readonly completed_at: string | null;
+}
+
+function getDomainStub(domain: string): DurableObjectStub<DomainHarnessAgent> {
+  return env.DOMAIN_HARNESS_AGENT.get(env.DOMAIN_HARNESS_AGENT.idFromName(domain));
+}
+
+function getSchedulePayloadRunId(payload: unknown): string | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return undefined;
+  }
+  const value = (payload as Record<string, unknown>).runId;
+  return typeof value === "string" ? value : undefined;
+}
+
+async function listScheduleSnapshots(
+  stub: DurableObjectStub<DomainHarnessAgent>,
+): Promise<readonly ScheduleSnapshot[]> {
+  return await runInDurableObject(stub, async (instance) => {
+    const schedules = await instance.listSchedules();
+    return schedules.map((s) => ({
+      id: s.id,
+      callback: String(s.callback),
+      payload: s.payload,
+    }));
+  });
+}
+
+async function cancelAllSchedules(stub: DurableObjectStub<DomainHarnessAgent>): Promise<void> {
+  await runInDurableObject(stub, async (instance) => {
+    const schedules = await instance.listSchedules();
+    for (const schedule of schedules) {
+      await instance.cancelSchedule(schedule.id);
+    }
+  });
+}
+
+async function triggerScheduledJob(
+  stub: DurableObjectStub<DomainHarnessAgent>,
+  scheduleId: string,
+): Promise<boolean> {
+  await runInDurableObject(stub, async (_instance, state) => {
+    const pastMs = Date.now() - 1_000;
+    state.storage.sql.exec("UPDATE cf_agents_jobs SET time = ? WHERE id = ?", pastMs, scheduleId);
+    const existingAlarm = await state.storage.getAlarm();
+    if (existingAlarm === null) {
+      await state.storage.setAlarm(pastMs);
+    }
+  });
+  return await runDurableObjectAlarm(stub);
+}
+
+async function readRawRunRow(
+  stub: DurableObjectStub<DomainHarnessAgent>,
+  runId: string,
+): Promise<RawRunRow | null> {
+  return await runInDurableObject(stub, (_instance, state) => {
+    const rows = state.storage.sql
+      .exec(
+        `SELECT
+          run_id,
+          status,
+          workflow_id,
+          base_harness_version,
+          started_at,
+          lease_expires_at,
+          dispatch_attempts,
+          error_message,
+          completed_at
+        FROM runs
+        WHERE run_id = ?
+        LIMIT 1`,
+        runId,
+      )
+      .toArray();
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+    return {
+      run_id: String(row.run_id),
+      status: String(row.status),
+      workflow_id: row.workflow_id === null ? null : String(row.workflow_id),
+      base_harness_version:
+        row.base_harness_version === null ? null : Number(row.base_harness_version),
+      started_at: row.started_at === null ? null : String(row.started_at),
+      lease_expires_at: row.lease_expires_at === null ? null : Number(row.lease_expires_at),
+      dispatch_attempts: Number(row.dispatch_attempts),
+      error_message: row.error_message === null ? null : String(row.error_message),
+      completed_at: row.completed_at === null ? null : String(row.completed_at),
+    };
+  });
 }
 
 function makeTokenUsageSummary(input: {
@@ -1528,5 +1639,671 @@ describe("6. Cross-domain parallel execution", () => {
     ]);
     expect(runsA.body.runs.map((r: RunSummary) => r.runId)).toEqual([postA.body.runId]);
     expect(runsB.body.runs.map((r: RunSummary) => r.runId)).toEqual([postB.body.runId]);
+  });
+});
+
+describe("7. Watchdog reconciliation (reconcileActiveRun): lease expiry, abnormal status, race guard, and rescheduling", () => {
+  it("fails a lease-expired running run, cancels its watchdog, and immediately advances queued run2", async () => {
+    const domain = uniqueDomain("watchdog-lease");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "lease-expired-1",
+      prompt: "First run whose lease will expire",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "after-lease-2",
+      prompt: "Queued run waiting for lease recovery",
+    });
+    expect(post2.res.status).toBe(202);
+    expect(post2.body.status).toBe("queued");
+    expect(post2.body.queuePosition).toBe(1);
+
+    const stub = getDomainStub(domain);
+    const schedulesBefore = await listScheduleSnapshots(stub);
+    const run1Watchdog = schedulesBefore.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(run1Watchdog).toBeDefined();
+
+    // Backdate lease_expires_at while run1 is actively running inside its 500ms retry window
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        Date.now() - 5_000,
+        post1.body.runId,
+      );
+    });
+
+    const alarmRan = await triggerScheduledJob(stub, run1Watchdog?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "failed",
+    });
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+      includeSteps: true,
+    });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(2);
+    await allInstances[1]?.waitForStatus("complete");
+
+    expect(run1Done.status).toBe("failed");
+    expect(run1Done.error).toMatch(/Run lease expired/);
+    expect(run1Done.timestamps.completedAt).not.toBeNull();
+
+    // Watchdog for run1 must be cancelled
+    const schedulesAfter = await listScheduleSnapshots(stub);
+    expect(
+      schedulesAfter.some(
+        (s) =>
+          s.callback === "reconcileActiveRun" &&
+          getSchedulePayloadRunId(s.payload) === post1.body.runId,
+      ),
+    ).toBe(false);
+
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+    expect(Date.parse(run1Done.timestamps.completedAt ?? "")).toBeLessThanOrEqual(
+      Date.parse(run2Done.timestamps.startedAt ?? ""),
+    );
+  });
+
+  it("detects externally terminated workflow via reconcileActiveRun, cancels watchdog, and advances run2", async () => {
+    const domain = uniqueDomain("watchdog-terminated");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "terminated-1",
+      prompt: "Run whose workflow is terminated externally",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "after-terminated-2",
+      prompt: "Queued run waiting for terminated recovery",
+    });
+    expect(post2.res.status).toBe(202);
+    expect(post2.body.status).toBe("queued");
+
+    const stub = getDomainStub(domain);
+    const schedulesBefore = await listScheduleSnapshots(stub);
+    const run1Watchdog = schedulesBefore.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(run1Watchdog).toBeDefined();
+
+    // Externally terminate workflow without delivering onWorkflowError
+    const wf1 = await env.HARNESS_WORKFLOW.get(post1.body.runId);
+    await wf1.terminate();
+
+    // Verify run1 is still stuck running before watchdog triggers
+    const stuckCheck = await fetchJson<RunDetailResponse>(
+      `/domains/${domain}/runs/${post1.body.runId}`,
+    );
+    expect(stuckCheck.body.status).toBe("running");
+
+    const alarmRan = await triggerScheduledJob(stub, run1Watchdog?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "failed",
+    });
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(2);
+    await allInstances[1]?.waitForStatus("complete");
+
+    expect(run1Done.status).toBe("failed");
+    expect(run1Done.error).toContain('Workflow entered "terminated" state');
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+    expect(Date.parse(run1Done.timestamps.completedAt ?? "")).toBeLessThanOrEqual(
+      Date.parse(run2Done.timestamps.startedAt ?? ""),
+    );
+
+    const schedulesAfter = await listScheduleSnapshots(stub);
+    expect(
+      schedulesAfter.some(
+        (s) =>
+          s.callback === "reconcileActiveRun" &&
+          getSchedulePayloadRunId(s.payload) === post1.body.runId,
+      ),
+    ).toBe(false);
+  });
+
+  it("recovers when getWorkflowStatus throws (unknown state) and advances queued run2", async () => {
+    const domain = uniqueDomain("watchdog-status-error");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "status-err-1",
+      prompt: "Run whose workflow status lookup throws",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "after-status-err-2",
+      prompt: "Queued run waiting for unknown status recovery",
+    });
+    expect(post2.res.status).toBe(202);
+    expect(post2.body.status).toBe("queued");
+
+    const stub = getDomainStub(domain);
+    const schedulesBefore = await listScheduleSnapshots(stub);
+    const run1Watchdog = schedulesBefore.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(run1Watchdog).toBeDefined();
+
+    // Simulate getWorkflowStatus throwing while run1 is actively running in its 500ms retry window
+    try {
+      await runInDurableObject(stub, (instance) => {
+        const originalGetStatus: DomainHarnessAgent["getWorkflowStatus"] =
+          instance.getWorkflowStatus;
+        instance.getWorkflowStatus = (async (workflowName, workflowId) => {
+          if (workflowId === post1.body.runId) {
+            throw new Error("simulated workflow status lookup outage");
+          }
+          return await originalGetStatus.call(instance, workflowName, workflowId);
+        }) as DomainHarnessAgent["getWorkflowStatus"];
+      });
+
+      const alarmRan = await triggerScheduledJob(stub, run1Watchdog?.id ?? "");
+      expect(alarmRan).toBe(true);
+    } finally {
+      await runInDurableObject(stub, (instance) => {
+        Reflect.deleteProperty(instance, "getWorkflowStatus");
+      });
+    }
+
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "failed",
+    });
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(2);
+    await allInstances[1]?.waitForStatus("complete");
+
+    expect(run1Done.status).toBe("failed");
+    expect(run1Done.error).toContain('Workflow entered "unknown" state');
+    expect(run1Done.error).toContain("simulated workflow status lookup outage");
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+  });
+
+  it("detects uncommitted complete workflow via reconcileActiveRun when callback is lost and advances run2", async () => {
+    const domain = uniqueDomain("watchdog-uncommitted");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "lost-complete-1",
+      prompt: "Workflow completes without commit or callback",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    // Bypass commit and reportComplete ONLY on run1 to simulate a completed workflow with lost callback
+    const [instance1] = await introspector.get();
+    expect(instance1).toBeDefined();
+    await instance1?.modify(async (m) => {
+      await m.mockStepResult({ name: "step-6-commit" }, { skipped: true });
+      await m.mockStepResult({ name: "__agent_reportComplete_0" }, { skipped: true });
+    });
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "after-lost-complete-2",
+      prompt: "Queued run waiting for uncommitted complete reconciliation",
+    });
+    expect(post2.res.status).toBe(202);
+    expect(post2.body.status).toBe("queued");
+
+    await instance1?.waitForStatus("complete");
+
+    // Workflow is complete, yet DB row is still stuck running because callback never arrived
+    const stuckCheck = await fetchJson<RunDetailResponse>(
+      `/domains/${domain}/runs/${post1.body.runId}`,
+    );
+    expect(stuckCheck.body.status).toBe("running");
+
+    const stub = getDomainStub(domain);
+    const schedulesBefore = await listScheduleSnapshots(stub);
+    const run1Watchdog = schedulesBefore.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(run1Watchdog).toBeDefined();
+
+    const alarmRan = await triggerScheduledJob(stub, run1Watchdog?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "failed",
+    });
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(2);
+    await allInstances[1]?.waitForStatus("complete");
+
+    expect(run1Done.status).toBe("failed");
+    expect(run1Done.error).toBe("Workflow completed without commit");
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+  });
+
+  it("ignores stale watchdog targeting another runId and reschedules watchdog for a healthy running run", async () => {
+    const domain = uniqueDomain("watchdog-race-and-reschedule");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "healthy-run-1",
+      prompt: "Healthy active run",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    const stub = getDomainStub(domain);
+
+    const initialRow = await readRawRunRow(stub, post1.body.runId);
+    expect(initialRow).not.toBeNull();
+    const originalLease = initialRow?.lease_expires_at ?? Date.now() + 900_000;
+
+    // Backdate lease temporarily: if a stale watchdog ignored targetRunId, it would wrongly fail run1!
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        Date.now() - 10_000,
+        post1.body.runId,
+      );
+    });
+
+    const staleOtherRunId = `run_${crypto.randomUUID()}`;
+    await runInDurableObject(stub, async (instance) => {
+      await instance.reconcileActiveRun({ runId: staleOtherRunId });
+    });
+
+    // Active run1 must remain completely untouched
+    const afterStaleCheck = await fetchJson<RunDetailResponse>(
+      `/domains/${domain}/runs/${post1.body.runId}`,
+    );
+    expect(afterStaleCheck.body.status).toBe("running");
+
+    // Restore valid lease and fire run1's REAL watchdog alarm while run1 is healthy
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        originalLease,
+        post1.body.runId,
+      );
+    });
+
+    const schedulesBefore = await listScheduleSnapshots(stub);
+    const watchdogBefore = schedulesBefore.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(watchdogBefore).toBeDefined();
+
+    const alarmRan = await triggerScheduledJob(stub, watchdogBefore?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    // Run1 must still be running and a fresh 60s watchdog must survive alarm completion
+    const afterHealthyReconcile = await fetchJson<RunDetailResponse>(
+      `/domains/${domain}/runs/${post1.body.runId}`,
+    );
+    expect(afterHealthyReconcile.body.status).toBe("running");
+
+    const schedulesAfterReconcile = await listScheduleSnapshots(stub);
+    const watchdogAfter = schedulesAfterReconcile.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" &&
+        getSchedulePayloadRunId(s.payload) === post1.body.runId,
+    );
+    expect(watchdogAfter).toBeDefined();
+    expect(watchdogAfter?.id).not.toBe(watchdogBefore?.id);
+
+    // Let run1 finish its retry naturally and confirm clean completion + watchdog cleanup
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "completed",
+    });
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(1);
+    await allInstances[0]?.waitForStatus("complete");
+    expect(run1Done.status).toBe("completed");
+
+    const schedulesFinal = await listScheduleSnapshots(stub);
+    expect(
+      schedulesFinal.some(
+        (s) =>
+          s.callback === "reconcileActiveRun" &&
+          getSchedulePayloadRunId(s.payload) === post1.body.runId,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("8. Workflow dispatch failure retries (boundary attempts 1, 2) and terminal failure on attempt 3", () => {
+  it("requeues on attempts 1 and 2 with cleared lock columns and surviving retry schedule, then fails on attempt 3 and dispatches run2", async () => {
+    const domain = uniqueDomain("dispatch-retry");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+
+    // Warm DO before installing controlled runWorkflow fault injection
+    const warmup = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(warmup.res.status).toBe(200);
+
+    const stub = getDomainStub(domain);
+    let run1Id = "";
+    let run2Id = "";
+
+    try {
+      await runInDurableObject(stub, (instance) => {
+        const originalRunWorkflow: DomainHarnessAgent["runWorkflow"] = instance.runWorkflow;
+        let failureCount = 0;
+        instance.runWorkflow = (async (...args) => {
+          if (failureCount < 3) {
+            failureCount += 1;
+            throw new Error(`simulated dispatch failure #${failureCount}`);
+          }
+          return await originalRunWorkflow.apply(instance, args);
+        }) as DomainHarnessAgent["runWorkflow"];
+      });
+
+      // Attempt 1 (< 3): fails dispatch -> returns to queued, clears lock columns, schedules pumpQueue
+      const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+        taskId: "dispatch-fail-1",
+        prompt: "Run that hits 3 workflow dispatch failures",
+      });
+      expect(post1.res.status).toBe(202);
+      expect(post1.body.status).toBe("queued");
+      expect(post1.body.queuePosition).toBe(1);
+      run1Id = post1.body.runId;
+
+      const rowAfterAttempt1 = await readRawRunRow(stub, run1Id);
+      expect(rowAfterAttempt1).toEqual({
+        run_id: run1Id,
+        status: "queued",
+        workflow_id: null,
+        base_harness_version: null,
+        started_at: null,
+        lease_expires_at: null,
+        dispatch_attempts: 1,
+        error_message: "simulated dispatch failure #1",
+        completed_at: null,
+      });
+
+      const schedulesAfterAttempt1 = await listScheduleSnapshots(stub);
+      const retrySchedule1 = schedulesAfterAttempt1.find((s) => s.callback === "pumpQueue");
+      expect(retrySchedule1).toBeDefined();
+
+      // Attempt 2 (< 3, triggered via real alarm): must still reset to queued AND keep a fresh retry schedule
+      const alarmRan = await triggerScheduledJob(stub, retrySchedule1?.id ?? "");
+      expect(alarmRan).toBe(true);
+
+      const rowAfterAttempt2 = await readRawRunRow(stub, run1Id);
+      expect(rowAfterAttempt2).toEqual({
+        run_id: run1Id,
+        status: "queued",
+        workflow_id: null,
+        base_harness_version: null,
+        started_at: null,
+        lease_expires_at: null,
+        dispatch_attempts: 2,
+        error_message: "simulated dispatch failure #2",
+        completed_at: null,
+      });
+
+      const schedulesAfterAttempt2 = await listScheduleSnapshots(stub);
+      const retrySchedule2 = schedulesAfterAttempt2.find((s) => s.callback === "pumpQueue");
+      expect(retrySchedule2).toBeDefined();
+      expect(retrySchedule2?.id).not.toBe(retrySchedule1?.id);
+
+      // Enqueue run2 behind run1: pumpQueue claims oldest queued (run1) for attempt 3 -> fails permanently
+      // and immediately recurses to dispatch run2 (call #4 succeeds!)
+      const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+        taskId: "dispatch-succeed-2",
+        prompt: "Queued run that succeeds after run1 exhausts dispatch retries",
+      });
+      expect(post2.res.status).toBe(202);
+      expect(post2.body.status).toBe("running");
+      expect(post2.body.queuePosition).toBe(0);
+      run2Id = post2.body.runId;
+
+      const rowAfterAttempt3 = await readRawRunRow(stub, run1Id);
+      expect(rowAfterAttempt3?.status).toBe("failed");
+      expect(rowAfterAttempt3?.dispatch_attempts).toBe(3);
+      expect(rowAfterAttempt3?.completed_at).toMatch(ISO_UTC_REGEX);
+      expect(rowAfterAttempt3?.error_message).toBe(
+        "Failed to dispatch workflow after 3 attempts: simulated dispatch failure #3",
+      );
+
+      const run2Done = await waitForRunTerminal(domain, run2Id, {
+        expectedStatus: "completed",
+      });
+      const allInstances = await introspector.get();
+      expect(allInstances).toHaveLength(1);
+      await allInstances[0]?.waitForStatus("complete");
+
+      expect(run2Done.status).toBe("completed");
+      expect(run2Done.deliverable).not.toBeNull();
+      expect(Date.parse(rowAfterAttempt3?.completed_at ?? "")).toBeLessThanOrEqual(
+        Date.parse(run2Done.timestamps.startedAt ?? ""),
+      );
+    } finally {
+      await runInDurableObject(stub, (instance) => {
+        Reflect.deleteProperty(instance, "runWorkflow");
+      });
+      await cancelAllSchedules(stub);
+    }
+  });
+});
+
+describe("9. Post-eviction automatic recovery via onStart()", () => {
+  it("auto-schedules recovery on cold boot when an expired running run and multiple queued runs survive eviction, then drains in FIFO order", async () => {
+    const domain = uniqueDomain("evict-recover-running");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepError({ name: "stub-execute" }, new Error("hold"), 1);
+    });
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "evict-run-1",
+      prompt: "Running run left expired before eviction",
+    });
+    expect(post1.res.status).toBe(202);
+    expect(post1.body.status).toBe("running");
+
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "evict-run-2",
+      prompt: "First queued run surviving eviction",
+    });
+    expect(post2.res.status).toBe(202);
+    expect(post2.body.status).toBe("queued");
+    expect(post2.body.queuePosition).toBe(1);
+
+    const post3 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "evict-run-3",
+      prompt: "Second queued run surviving eviction",
+    });
+    expect(post3.res.status).toBe(202);
+    expect(post3.body.status).toBe("queued");
+    expect(post3.body.queuePosition).toBe(2);
+
+    // Expire run1's lease and remove all existing schedules so ONLY onStart() can schedule recovery
+    const stub = getDomainStub(domain);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET lease_expires_at = ? WHERE run_id = ?",
+        Date.now() - 5_000,
+        post1.body.runId,
+      );
+    });
+    await cancelAllSchedules(stub);
+    expect(await listScheduleSnapshots(stub)).toEqual([]);
+
+    // Evict DO completely and trigger cold boot via read-only GET /runs
+    await evictDurableObject(stub);
+    const coldRead = await fetchJson<ListRunsResponse>(`/domains/${domain}/runs`);
+    expect(coldRead.res.status).toBe(200);
+    expect(coldRead.body.count).toBe(3);
+
+    // onStart() must have automatically scheduled reconcileActiveRun({})
+    const schedulesAfterBoot = await listScheduleSnapshots(stub);
+    const recoveryJob = schedulesAfterBoot.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" && getSchedulePayloadRunId(s.payload) === undefined,
+    );
+    expect(recoveryJob).toBeDefined();
+
+    // Fire the onStart() recovery job via real DO alarm
+    const alarmRan = await triggerScheduledJob(stub, recoveryJob?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    const run1Done = await waitForRunTerminal(domain, post1.body.runId, {
+      expectedStatus: "failed",
+    });
+    const run2Done = await waitForRunTerminal(domain, post2.body.runId, {
+      expectedStatus: "completed",
+    });
+    const run3Done = await waitForRunTerminal(domain, post3.body.runId, {
+      expectedStatus: "completed",
+    });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(3);
+    await allInstances[1]?.waitForStatus("complete");
+    await allInstances[2]?.waitForStatus("complete");
+
+    expect(run1Done.status).toBe("failed");
+    expect(run1Done.error).toMatch(/Run lease expired/);
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+    expect(run3Done.status).toBe("completed");
+    expect(run3Done.deliverable).not.toBeNull();
+
+    expect(Date.parse(run1Done.timestamps.completedAt ?? "")).toBeLessThanOrEqual(
+      Date.parse(run2Done.timestamps.startedAt ?? ""),
+    );
+    expect(Date.parse(run2Done.timestamps.completedAt ?? "")).toBeLessThanOrEqual(
+      Date.parse(run3Done.timestamps.startedAt ?? ""),
+    );
+  });
+
+  it("auto-schedules recovery on cold boot when only queued runs survive eviction, then drains them in FIFO order", async () => {
+    const domain = uniqueDomain("evict-recover-queued");
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+
+    const warmup = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(warmup.res.status).toBe(200);
+
+    const stub = getDomainStub(domain);
+    let run1Id = "";
+    let run2Id = "";
+
+    // Produce two stranded queued runs with no running run and no active schedules prior to eviction
+    try {
+      await runInDurableObject(stub, (instance) => {
+        instance.runWorkflow = (async () => {
+          throw new Error("temporary pre-eviction dispatch outage");
+        }) as DomainHarnessAgent["runWorkflow"];
+      });
+
+      const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+        taskId: "stranded-queued-1",
+        prompt: "First stranded queued run",
+      });
+      expect(post1.res.status).toBe(202);
+      expect(post1.body.status).toBe("queued");
+      run1Id = post1.body.runId;
+
+      const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+        taskId: "stranded-queued-2",
+        prompt: "Second stranded queued run",
+      });
+      expect(post2.res.status).toBe(202);
+      expect(post2.body.status).toBe("queued");
+      run2Id = post2.body.runId;
+    } finally {
+      await runInDurableObject(stub, (instance) => {
+        Reflect.deleteProperty(instance, "runWorkflow");
+      });
+    }
+
+    await cancelAllSchedules(stub);
+    expect(await listScheduleSnapshots(stub)).toEqual([]);
+    expect(await introspector.get()).toHaveLength(0);
+
+    // Evict DO completely and trigger cold boot via read-only GET /runs
+    await evictDurableObject(stub);
+    const coldRead = await fetchJson<ListRunsResponse>(`/domains/${domain}/runs`);
+    expect(coldRead.res.status).toBe(200);
+    expect(coldRead.body.runs.map((r) => r.status)).toEqual(["queued", "queued"]);
+
+    // onStart() must automatically schedule reconcileActiveRun({}) for queued-only recovery
+    const schedulesAfterBoot = await listScheduleSnapshots(stub);
+    const recoveryJob = schedulesAfterBoot.find(
+      (s) =>
+        s.callback === "reconcileActiveRun" && getSchedulePayloadRunId(s.payload) === undefined,
+    );
+    expect(recoveryJob).toBeDefined();
+
+    // Fire the onStart() recovery job via real DO alarm -> drains run1 then run2 in FIFO order
+    const alarmRan = await triggerScheduledJob(stub, recoveryJob?.id ?? "");
+    expect(alarmRan).toBe(true);
+
+    const run1Done = await waitForRunTerminal(domain, run1Id, { expectedStatus: "completed" });
+    const run2Done = await waitForRunTerminal(domain, run2Id, { expectedStatus: "completed" });
+
+    const allInstances = await introspector.get();
+    expect(allInstances).toHaveLength(2);
+    for (const instance of allInstances) {
+      await instance.waitForStatus("complete");
+    }
+
+    expect(run1Done.status).toBe("completed");
+    expect(run1Done.deliverable).not.toBeNull();
+    expect(run2Done.status).toBe("completed");
+    expect(run2Done.deliverable).not.toBeNull();
+    expect(Date.parse(run1Done.timestamps.completedAt ?? "")).toBeLessThanOrEqual(
+      Date.parse(run2Done.timestamps.startedAt ?? ""),
+    );
   });
 });
