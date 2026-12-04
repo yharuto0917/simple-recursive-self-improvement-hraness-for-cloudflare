@@ -65,6 +65,24 @@ func TestValidateRunID(t *testing.T) {
 	}
 }
 
+func TestUTF16Len(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{"hello", 5},
+		{"日本語", 3},
+		{"😀", 2},
+		{"aあ😀", 4},
+	}
+	for _, tc := range cases {
+		if got := UTF16Len(tc.in); got != tc.want {
+			t.Errorf("UTF16Len(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestValidateAPIURL(t *testing.T) {
 	valid := []struct {
 		in   string
@@ -72,8 +90,11 @@ func TestValidateAPIURL(t *testing.T) {
 	}{
 		{"http://127.0.0.1:8787", "http://127.0.0.1:8787"},
 		{"http://127.0.0.1:8787/", "http://127.0.0.1:8787"},
+		{"http://127.0.0.1:1", "http://127.0.0.1:1"},
+		{"http://127.0.0.1:65535", "http://127.0.0.1:65535"},
 		{"  https://api.example.com/v1///  ", "https://api.example.com/v1"},
 		{"HTTPS://Example.COM:8443/", "https://Example.COM:8443"},
+		{"http://[::1]/", "http://[::1]"},
 		{"http://[::1]:8787/", "http://[::1]:8787"},
 	}
 	for _, tc := range valid {
@@ -94,9 +115,20 @@ func TestValidateAPIURL(t *testing.T) {
 		"ftp://example.com",
 		"http:///no-host",
 		"http://:8787",
-		"http://127.0.0.1:8787?foo=bar",
-		"http://127.0.0.1:8787#frag",
+		"http://127.0.0.1:",
+		"http://[::1]:",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:65536",
+		"http://127.0.0.1:99999999999999999999",
+		"http://127.0.0.1:-1",
 		"http://127.0.0.1:badport",
+		"http://user:pass@127.0.0.1:8787",
+		"http://user@127.0.0.1:8787",
+		"http://@127.0.0.1:8787",
+		"http://127.0.0.1:8787?",
+		"http://127.0.0.1:8787?foo=bar",
+		"http://127.0.0.1:8787#",
+		"http://127.0.0.1:8787#frag",
 	}
 	for _, raw := range invalid {
 		if got, err := ValidateAPIURL(raw); err == nil {
@@ -253,6 +285,45 @@ func TestValidateTaskIDPromptAndFiles(t *testing.T) {
 	if err := ValidateFiles(map[string]string{"../escape.txt": "bad"}); err == nil {
 		t.Errorf("ValidateFiles(traversal filename) expected error, got nil")
 	}
+
+	// Invalid UTF-8 rejected in taskId, prompt, files, and EnqueueTaskRequest
+	badUTF8 := string([]byte{0xff, 0xfe, 'a'})
+	if err := ValidateTaskID(badUTF8); err == nil {
+		t.Errorf("ValidateTaskID(invalid UTF-8) expected error, got nil")
+	}
+	if err := ValidatePrompt(badUTF8); err == nil {
+		t.Errorf("ValidatePrompt(invalid UTF-8) expected error, got nil")
+	}
+	if err := ValidateFiles(map[string]string{"bin.dat": badUTF8}); err == nil {
+		t.Errorf("ValidateFiles(invalid UTF-8) expected error, got nil")
+	}
+	if err := ValidateEnqueueTaskRequest(EnqueueTaskRequest{
+		TaskID: "task-1",
+		Prompt: "ok",
+		Files:  map[string]string{"bin.dat": badUTF8},
+	}); err == nil {
+		t.Errorf("ValidateEnqueueTaskRequest(invalid UTF-8 file) expected error, got nil")
+	}
+
+	// Marshaled task body > MaxTaskBodyBytes (512 KiB) via JSON escape expansion:
+	// 3 files x 100 KiB of '"' = 300 KiB raw (< 384 KiB), expands to ~600 KiB JSON (> 512 KiB).
+	escapedChunk := strings.Repeat(`"`, 100*1024)
+	escapedFiles := map[string]string{
+		"a.txt": escapedChunk,
+		"b.txt": escapedChunk,
+		"c.txt": escapedChunk,
+	}
+	if err := ValidateFiles(escapedFiles); err != nil {
+		t.Fatalf("ValidateFiles(escapedFiles) expected pass before JSON expansion, got: %v", err)
+	}
+	err := ValidateEnqueueTaskRequest(EnqueueTaskRequest{
+		TaskID: "task-escape",
+		Prompt: "Analyze",
+		Files:  escapedFiles,
+	})
+	if err == nil || !strings.Contains(err.Error(), "524288") {
+		t.Errorf("ValidateEnqueueTaskRequest(>512 KiB JSON) = %v, want MaxTaskBodyBytes error", err)
+	}
 }
 
 func TestValidateLimit(t *testing.T) {
@@ -350,12 +421,59 @@ func TestConfigPatchRequestMarshalAndValidate(t *testing.T) {
 		t.Errorf("resetAll JSON = %s", string(b))
 	}
 
-	// 5. Invalid values rejected
+	// 5. Invalid values and >16 KiB body rejected
 	if err := ValidateConfigPatchRequest(ConfigPatchRequest{MaxToolTurns: Some(31)}); err == nil {
 		t.Errorf("expected error for maxToolTurns=31")
 	}
 	if err := ValidateConfigPatchRequest(ConfigPatchRequest{ImproverModel: Some("INVALID MODEL")}); err == nil {
 		t.Errorf("expected error for invalid improverModel")
+	}
+	oversizedPatch := ConfigPatchRequest{
+		SolverModel: Some(strings.Repeat("a", MaxConfigBodyBytes)),
+	}
+	if err := ValidateConfigPatchRequest(oversizedPatch); err == nil || !strings.Contains(err.Error(), "16384") {
+		t.Errorf("ValidateConfigPatchRequest(>16 KiB) = %v, want MaxConfigBodyBytes error", err)
+	}
+}
+
+func TestTokenUsageHasUsage(t *testing.T) {
+	var nilSummary *TokenUsageSummary
+	if nilSummary.HasUsage() {
+		t.Errorf("nil TokenUsageSummary.HasUsage() = true, want false")
+	}
+	if (&TokenUsageSummary{}).HasUsage() {
+		t.Errorf("zero TokenUsageSummary.HasUsage() = true, want false")
+	}
+	if !(&TokenUsageSummary{LLMCalls: 1}).HasUsage() {
+		t.Errorf("TokenUsageSummary{LLMCalls:1}.HasUsage() = false, want true")
+	}
+	if !(&TokenUsageSummary{TotalTokens: 42}).HasUsage() {
+		t.Errorf("TokenUsageSummary{TotalTokens:42}.HasUsage() = false, want true")
+	}
+
+	var nilRun *RunTokenUsage
+	if nilRun.HasUsage() {
+		t.Errorf("nil RunTokenUsage.HasUsage() = true, want false")
+	}
+	// Workers returns all-zero RunTokenUsage with non-nil all-zero Solver and Improver for queued runs.
+	allZero := &RunTokenUsage{
+		Solver:   &TokenUsageSummary{},
+		Improver: &TokenUsageSummary{},
+	}
+	if allZero.HasUsage() {
+		t.Errorf("all-zero RunTokenUsage.HasUsage() = true, want false")
+	}
+	if !(&RunTokenUsage{TokenUsageSummary: TokenUsageSummary{LLMCalls: 1}}).HasUsage() {
+		t.Errorf("top-level LLMCalls RunTokenUsage.HasUsage() = false, want true")
+	}
+	if !(&RunTokenUsage{TokenUsageSummary: TokenUsageSummary{TotalTokens: 10}}).HasUsage() {
+		t.Errorf("top-level TotalTokens RunTokenUsage.HasUsage() = false, want true")
+	}
+	if !(&RunTokenUsage{Solver: &TokenUsageSummary{LLMCalls: 1}}).HasUsage() {
+		t.Errorf("solver-only RunTokenUsage.HasUsage() = false, want true")
+	}
+	if !(&RunTokenUsage{Improver: &TokenUsageSummary{TotalTokens: 5}}).HasUsage() {
+		t.Errorf("improver-only RunTokenUsage.HasUsage() = false, want true")
 	}
 }
 

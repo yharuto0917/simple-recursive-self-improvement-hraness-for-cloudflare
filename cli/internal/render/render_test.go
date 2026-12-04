@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"charm.land/lipgloss/v2"
 )
 
 func TestNewThemeDarkAndLight(t *testing.T) {
@@ -383,5 +386,94 @@ func TestNumberPercentAndTimestampFormatting(t *testing.T) {
 	}
 	if got := SingleLine("  hello\n\tworld  \n foo "); got != "hello world foo" {
 		t.Errorf("SingleLine = %q, want 'hello world foo'", got)
+	}
+}
+
+func TestDisplayWidthAndTruncateWidth(t *testing.T) {
+	if got := DisplayWidth("日本語"); got != 6 {
+		t.Errorf("DisplayWidth(\"日本語\") = %d, want 6", got)
+	}
+	if got := DisplayWidth("abc"); got != 3 {
+		t.Errorf("DisplayWidth(\"abc\") = %d, want 3", got)
+	}
+
+	cases := []struct {
+		name    string
+		input   string
+		maxCols int
+		want    string
+	}{
+		{"negative maxCols", "hello", -1, ""},
+		{"zero maxCols", "hello", 0, ""},
+		{"empty input", "", 5, ""},
+		{"ascii fits exact", "hello", 5, "hello"},
+		{"ascii fits wider", "hello", 10, "hello"},
+		{"ascii width 1 truncated", "hello", 1, "…"},
+		{"ascii width 2", "hello", 2, "h…"},
+		{"ascii width 4", "hello", 4, "hel…"},
+		{"cjk width 0", "日本語の教訓テスト", 0, ""},
+		{"cjk width 1", "日本語の教訓テスト", 1, "…"},
+		{"cjk width 2 cannot fit 2-cell+ellipsis", "日本語の教訓テスト", 2, "…"},
+		{"cjk width 3", "日本語の教訓テスト", 3, "日…"},
+		{"cjk width 4", "日本語の教訓テスト", 4, "日…"},
+		{"cjk width 5", "日本語の教訓テスト", 5, "日本…"},
+		{"cjk width 10", "日本語の教訓テスト", 10, "日本語の…"},
+		{"cjk fits exact", "日本語", 6, "日本語"},
+		{"mixed ascii+cjk width 4", "a日b本c", 4, "a日…"},
+		{"mixed ascii+cjk width 5", "a日b本c", 5, "a日b…"},
+		{"mixed ascii+cjk width 6", "a日b本c", 6, "a日b…"},
+		{"mixed ascii+cjk fits", "a日b本c", 7, "a日b本c"},
+		{"combining mark preserved", "e\u0301ab", 2, "e\u0301…"},
+		{"combining mark fits", "e\u0301ab", 3, "e\u0301ab"},
+		{"variation selector not split", "a\u2764\uFE0Fb", 3, "a…"},
+		{"emoji width 2 cannot fit with ellipsis", "🚀abc", 2, "…"},
+		{"emoji width 3", "🚀abc", 3, "🚀…"},
+		{"emoji width 4", "🚀abc", 4, "🚀a…"},
+		{"zwj family emoji width 2", "👨‍👩‍👧‍👦abc", 2, "…"},
+		{"zwj family emoji width 3", "👨‍👩‍👧‍👦abc", 3, "👨‍👩‍👧‍👦…"},
+		{"flag emoji width 2", "🇯🇵abc", 2, "…"},
+		{"flag emoji width 3", "🇯🇵abc", 3, "🇯🇵…"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TruncateWidth(tc.input, tc.maxCols)
+			if got != tc.want {
+				t.Errorf("TruncateWidth(%q, %d) = %q, want %q", tc.input, tc.maxCols, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("TruncateWidth(%q, %d) produced invalid UTF-8: %q", tc.input, tc.maxCols, got)
+			}
+			wantBound := tc.maxCols
+			if wantBound < 0 {
+				wantBound = 0
+			}
+			if w := lipgloss.Width(got); w > wantBound {
+				t.Errorf("lipgloss.Width(TruncateWidth(%q, %d)) = %d > %d (got %q)", tc.input, tc.maxCols, w, wantBound, got)
+			}
+		})
+	}
+
+	// Exhaustive sweep across widths 0..20 for tricky inputs to guarantee width invariant.
+	inputs := []string{
+		"hello world",
+		"日本語の教訓テスト",
+		"a日b本c語d",
+		"e\u0301a\u0301b\u0301c\u0301",
+		"🚀🔥✨test",
+		"👨‍👩‍👧‍👦🇯🇵日本語abc",
+		"a\u2764\uFE0Fb\u2764\uFE0Fc",
+		"ab\ncdefgh",
+	}
+	for _, in := range inputs {
+		for maxCols := 0; maxCols <= 20; maxCols++ {
+			got := TruncateWidth(in, maxCols)
+			if w := lipgloss.Width(got); w > maxCols {
+				t.Fatalf("invariant violated: input=%q maxCols=%d got=%q width=%d", in, maxCols, got, w)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("invalid UTF-8: input=%q maxCols=%d got=%q", in, maxCols, got)
+			}
+		}
 	}
 }

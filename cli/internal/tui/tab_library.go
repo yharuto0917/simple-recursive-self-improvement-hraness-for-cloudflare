@@ -18,8 +18,11 @@ type LibraryTab struct {
 	selected          int
 	listOffset        int
 	viewport          viewport.Model
+	listInnerWidth    int
+	listInnerHeight   int
 	detailInnerWidth  int
 	detailInnerHeight int
+	topHeader         string
 	theme             render.Theme
 }
 
@@ -29,6 +32,8 @@ func NewLibraryTab(theme render.Theme) LibraryTab {
 	vp.SoftWrap = true
 	return LibraryTab{
 		viewport:          vp,
+		listInnerWidth:    36,
+		listInnerHeight:   20,
 		detailInnerWidth:  60,
 		detailInnerHeight: 20,
 		theme:             theme,
@@ -41,10 +46,13 @@ func (t *LibraryTab) SetTheme(theme render.Theme) {
 	t.syncViewportContent(false)
 }
 
-// SetSize updates inner dimensions for the detail pane and resizes the viewport.
-func (t *LibraryTab) SetSize(detailInnerW, detailInnerH int) {
+// SetSize persists inner list and detail dimensions, clamps list scroll offset, and resizes the viewport.
+func (t *LibraryTab) SetSize(listInnerW, listInnerH, detailInnerW, detailInnerH int) {
+	t.listInnerWidth = maxInt(1, listInnerW)
+	t.listInnerHeight = maxInt(1, listInnerH)
 	t.detailInnerWidth = maxInt(1, detailInnerW)
 	t.detailInnerHeight = maxInt(1, detailInnerH)
+	t.clampListOffset()
 	t.syncViewportContent(false)
 }
 
@@ -82,20 +90,27 @@ func (t *LibraryTab) SetEntries(entries []api.LibraryEntry) {
 		}
 	}
 	t.selected = nextIdx
-	t.syncViewportContent(prevID == "")
+	t.clampListOffset()
+	changed := prevID == "" || t.entries[t.selected].EntryID != prevID
+	t.syncViewportContent(changed)
 }
 
 // Count returns the number of loaded library entries.
-func (t *LibraryTab) Count() int {
+func (t LibraryTab) Count() int {
 	return len(t.entries)
 }
 
 // SelectedEntry returns the currently highlighted LibraryEntry, if present.
-func (t *LibraryTab) SelectedEntry() (api.LibraryEntry, bool) {
+func (t LibraryTab) SelectedEntry() (api.LibraryEntry, bool) {
 	if !t.loaded || len(t.entries) == 0 || t.selected < 0 || t.selected >= len(t.entries) {
 		return api.LibraryEntry{}, false
 	}
 	return t.entries[t.selected], true
+}
+
+// ListOffset returns the current scroll window start index.
+func (t LibraryTab) ListOffset() int {
+	return t.listOffset
 }
 
 // MoveSelection moves the library cursor by delta.
@@ -113,7 +128,29 @@ func (t *LibraryTab) MoveSelection(delta int) {
 	}
 	if next != prev {
 		t.selected = next
+		t.clampListOffset()
 		t.syncViewportContent(true)
+	}
+}
+
+func (t *LibraryTab) clampListOffset() {
+	if len(t.entries) == 0 {
+		t.listOffset = 0
+		return
+	}
+	maxVisible := visibleListItemCount(t.listInnerHeight)
+	if t.selected < t.listOffset {
+		t.listOffset = t.selected
+	}
+	if t.selected >= t.listOffset+maxVisible {
+		t.listOffset = t.selected - maxVisible + 1
+	}
+	maxOffset := maxInt(0, len(t.entries)-maxVisible)
+	if t.listOffset > maxOffset {
+		t.listOffset = maxOffset
+	}
+	if t.listOffset < 0 {
+		t.listOffset = 0
 	}
 }
 
@@ -146,37 +183,31 @@ func (t *LibraryTab) HalfPageDown() {
 	t.viewport.HalfPageDown()
 }
 
-// RenderList renders the left/top Library lessons list pane content.
-func (t *LibraryTab) RenderList(innerW, innerH int) string {
+// RenderList renders the left/top Library lessons list pane content purely without mutating state.
+func (t LibraryTab) RenderList(innerW, innerH int) string {
 	var b strings.Builder
-	b.WriteString(t.theme.SectionTitle.Render(fmt.Sprintf("Library (%d)", len(t.entries))))
+	b.WriteString(t.theme.SectionTitle.Render(render.TruncateWidth(fmt.Sprintf("Library (%d)", len(t.entries)), innerW)))
 	b.WriteString("\n")
 
 	if !t.loaded {
-		b.WriteString(t.theme.Muted.Render("Loading library..."))
+		b.WriteString(t.theme.Muted.Render(render.TruncateWidth("Loading library...", innerW)))
 		return b.String()
 	}
 	if len(t.entries) == 0 {
-		b.WriteString(t.theme.Muted.Render("No library lessons committed yet."))
+		b.WriteString(t.theme.Muted.Render(render.TruncateWidth("No library lessons committed yet.", innerW)))
 		return b.String()
 	}
 
-	availRows := maxInt(2, innerH-1)
-	const rowsPerItem = 2
-	maxVisible := maxInt(1, availRows/rowsPerItem)
-
-	if t.selected < t.listOffset {
-		t.listOffset = t.selected
+	maxVisible := visibleListItemCount(innerH)
+	start := t.listOffset
+	if start < 0 {
+		start = 0
 	}
-	if t.selected >= t.listOffset+maxVisible {
-		t.listOffset = t.selected - maxVisible + 1
+	if start >= len(t.entries) {
+		start = maxInt(0, len(t.entries)-1)
 	}
-	if t.listOffset < 0 {
-		t.listOffset = 0
-	}
-
-	end := minInt(len(t.entries), t.listOffset+maxVisible)
-	for i := t.listOffset; i < end; i++ {
+	end := minInt(len(t.entries), start+maxVisible)
+	for i := start; i < end; i++ {
 		e := t.entries[i]
 		line1, line2 := formatLibraryListItem(e, innerW, i == t.selected, t.theme)
 		b.WriteString(line1)
@@ -197,15 +228,16 @@ func formatLibraryListItem(e api.LibraryEntry, innerW int, selected bool, theme 
 
 	trans := FormatLibraryVersionTransition(e)
 	ts := render.FormatTimestampShort(e.CreatedAt)
-	cueExcerpt := render.Truncate(render.SingleLine(e.Cue), maxInt(8, innerW-4))
+	cueExcerpt := render.TruncateWidth(render.SingleLine(e.Cue), maxInt(4, innerW-4))
 
 	if selected {
 		confLabel := compactConfidenceLabel(e.Confidence)
 		raw1 := fmt.Sprintf("%s%-4s %s", prefix, confLabel, trans)
 		gap := maxInt(1, innerW-lipgloss.Width(raw1)-lipgloss.Width(ts))
-		line1 := raw1 + strings.Repeat(" ", gap) + ts
-		line2 := "    " + cueExcerpt
-		return theme.SelectedItem.Width(innerW).Render(line1), theme.SelectedItem.Width(innerW).Render(line2)
+		line1 := render.TruncateWidth(raw1+strings.Repeat(" ", gap)+ts, innerW)
+		line2 := render.TruncateWidth("    "+cueExcerpt, innerW)
+		return theme.SelectedItem.Width(innerW).MaxWidth(innerW).Render(line1),
+			theme.SelectedItem.Width(innerW).MaxWidth(innerW).Render(line2)
 	}
 
 	badge := render.RenderConfidenceBadge(e.Confidence, theme)
@@ -217,7 +249,7 @@ func formatLibraryListItem(e api.LibraryEntry, innerW int, selected bool, theme 
 	left1 := fmt.Sprintf("%s%s  %s", prefix, badge, transStyled)
 	right1 := theme.Muted.Render(ts)
 	gap1 := maxInt(1, innerW-lipgloss.Width(left1)-lipgloss.Width(right1))
-	line1 := left1 + strings.Repeat(" ", gap1) + right1
+	line1 := lipgloss.NewStyle().MaxWidth(innerW).Render(left1 + strings.Repeat(" ", gap1) + right1)
 
 	line2 := "    " + theme.NormalItem.Render(cueExcerpt)
 	return line1, lipgloss.NewStyle().MaxWidth(innerW).Render(line2)
@@ -245,27 +277,20 @@ func FormatLibraryVersionTransition(e api.LibraryEntry) string {
 	return fmt.Sprintf("v%d→v%d", e.HarnessVersionBefore, *e.HarnessVersionAfter)
 }
 
-// RenderDetail renders the right/bottom Library detail pane (metadata + wrapped Cue/Lesson/Evidence).
-func (t *LibraryTab) RenderDetail() string {
-	e, ok := t.SelectedEntry()
-	if !ok {
+// RenderDetail renders the right/bottom Library detail pane purely without mutating state.
+func (t LibraryTab) RenderDetail() string {
+	if _, ok := t.SelectedEntry(); !ok {
 		if !t.loaded {
 			return t.theme.Muted.Render("Loading library details...")
 		}
 		return t.theme.Muted.Render("Select a lesson to inspect cue, lesson, and evidence.")
 	}
 
-	topHeader := t.buildTopHeader(e)
-	vpHeight := maxInt(1, t.detailInnerHeight-lipgloss.Height(topHeader)-1)
-	if t.viewport.Height() != vpHeight || t.viewport.Width() != t.detailInnerWidth {
-		t.viewport.SetWidth(t.detailInnerWidth)
-		t.viewport.SetHeight(vpHeight)
-	}
 	divider := t.theme.Muted.Render(strings.Repeat("─", maxInt(1, t.detailInnerWidth)))
-	return topHeader + "\n" + divider + "\n" + t.viewport.View()
+	return t.topHeader + "\n" + divider + "\n" + t.viewport.View()
 }
 
-func (t *LibraryTab) buildTopHeader(e api.LibraryEntry) string {
+func (t LibraryTab) buildTopHeader(e api.LibraryEntry) string {
 	trans := FormatLibraryVersionTransition(e)
 	transStyled := t.theme.Accent.Render(trans)
 	if e.HarnessVersionAfter == nil {
@@ -291,13 +316,15 @@ func (t *LibraryTab) buildTopHeader(e api.LibraryEntry) string {
 func (t *LibraryTab) syncViewportContent(resetTop bool) {
 	e, ok := t.SelectedEntry()
 	if !ok {
+		t.topHeader = ""
 		t.viewport.SetWidth(maxInt(1, t.detailInnerWidth))
 		t.viewport.SetHeight(maxInt(1, t.detailInnerHeight))
 		t.viewport.SetContent("")
 		return
 	}
-	topHeader := t.buildTopHeader(e)
-	vpHeight := maxInt(1, t.detailInnerHeight-lipgloss.Height(topHeader)-1)
+	rawHeader := t.buildTopHeader(e)
+	clampedHeader, vpHeight := fitDetailHeaderAndViewport(rawHeader, t.detailInnerHeight)
+	t.topHeader = clampedHeader
 	t.viewport.SetWidth(maxInt(1, t.detailInnerWidth))
 	t.viewport.SetHeight(vpHeight)
 

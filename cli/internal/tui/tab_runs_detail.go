@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
 )
@@ -91,7 +93,7 @@ func renderRunsOverview(
 		writeDeliverableSummary(&b, *detail.Deliverable, theme)
 	}
 
-	// Reflection & attributions table (prefer top-level detail.Reflection, enrich with reflect step if present).
+	// Reflection & attributions table (enrich with reflect step when present).
 	var reflectStep *api.ReflectStepPayload
 	if rec, ok := api.FindStep(detail.Steps, api.StepReflect); ok {
 		if decoded, err := api.DecodeReflect(rec.Payload); err == nil {
@@ -108,22 +110,32 @@ func renderRunsOverview(
 	b.WriteString(theme.SectionTitle.Render("Reflection & Attributions"))
 	b.WriteString("\n")
 	if reflection == nil && reflectStep == nil {
-		if run.ComposeDecision != nil && *run.ComposeDecision == api.ComposeDecisionKeepBase {
-			b.WriteString(theme.Muted.Render("Reflection skipped (Compose decision: KEEP_BASE)."))
+		if isKeepBaseRun(run) {
+			b.WriteString(theme.Muted.Render(keepBaseSkipCopy("Reflection", run)))
 			b.WriteString("\n")
 		} else {
 			b.WriteString(theme.Muted.Render("No reflection recorded yet."))
 			b.WriteString("\n")
 		}
 	} else {
+		effectiveAction, effectiveEntry, guarded := resolveEffectiveLibraryOutcome(run, reflection, reflectStep)
+
 		if reflection != nil {
 			writeKV(&b, "Adopt Candidate", formatBool(reflection.AdoptCandidate), theme)
-			writeKV(&b, "Library Action", reflection.LibraryAction, theme)
-			if strings.TrimSpace(reflection.AdoptReasoning) != "" {
-				b.WriteString(theme.Label.Render("Reasoning: "))
-				b.WriteString(theme.Value.Render(reflection.AdoptReasoning))
-				b.WriteString("\n")
-			}
+		}
+		actionDisplay := effectiveAction
+		if actionDisplay == "" {
+			actionDisplay = "-"
+		}
+		if guarded {
+			actionDisplay = api.LibraryActionNoEntry + " (guarded)"
+		}
+		writeKV(&b, "Library Action", actionDisplay, theme)
+
+		if reflection != nil && strings.TrimSpace(reflection.AdoptReasoning) != "" {
+			b.WriteString(theme.Label.Render("Reasoning: "))
+			b.WriteString(theme.Value.Render(reflection.AdoptReasoning))
+			b.WriteString("\n")
 		}
 		if reflectStep != nil && len(reflectStep.GuardReasons) > 0 {
 			writeKV(&b, "Guard Reasons", strings.Join(reflectStep.GuardReasons, "; "), theme)
@@ -138,24 +150,56 @@ func renderRunsOverview(
 			b.WriteString("\n")
 		}
 
-		var libEntry *api.LibraryEntryInput
-		if reflectStep != nil && reflectStep.EffectiveLibraryEntry != nil {
-			libEntry = reflectStep.EffectiveLibraryEntry
-		} else if reflection != nil && reflection.LibraryEntry != nil {
-			libEntry = reflection.LibraryEntry
-		}
-		if libEntry != nil {
+		// Only render a committed lesson when the effective library action is COMMIT.
+		if effectiveAction == api.LibraryActionCommit && effectiveEntry != nil {
 			b.WriteString("\n")
 			b.WriteString(theme.SectionTitle.Render("Committed Lesson"))
 			b.WriteString("\n")
-			writeKV(&b, "Confidence", render.RenderConfidenceBadge(libEntry.Confidence, theme), theme)
-			writeKV(&b, "Cue", libEntry.Cue, theme)
-			writeKV(&b, "Lesson", libEntry.Lesson, theme)
-			writeKV(&b, "Evidence", libEntry.Evidence, theme)
+			writeKV(&b, "Confidence", render.RenderConfidenceBadge(effectiveEntry.Confidence, theme), theme)
+			writeKV(&b, "Cue", effectiveEntry.Cue, theme)
+			writeKV(&b, "Lesson", effectiveEntry.Lesson, theme)
+			writeKV(&b, "Evidence", effectiveEntry.Evidence, theme)
 		}
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// resolveEffectiveLibraryOutcome enforces Workers guard semantics:
+// when a reflect step is present, ONLY EffectiveLibraryAction / EffectiveLibraryEntry are trusted;
+// when no reflect step is present, run.LibraryAction governs whether reflection.LibraryEntry was committed.
+func resolveEffectiveLibraryOutcome(
+	run api.RunSummary,
+	reflection *api.ReflectOutput,
+	reflectStep *api.ReflectStepPayload,
+) (effectiveAction string, effectiveEntry *api.LibraryEntryInput, guarded bool) {
+	if reflectStep != nil {
+		effectiveAction = strings.TrimSpace(reflectStep.EffectiveLibraryAction)
+		if effectiveAction == api.LibraryActionCommit {
+			effectiveEntry = reflectStep.EffectiveLibraryEntry
+		}
+	} else {
+		if run.LibraryAction != nil {
+			effectiveAction = strings.TrimSpace(*run.LibraryAction)
+		}
+		if effectiveAction == api.LibraryActionCommit && reflection != nil {
+			effectiveEntry = reflection.LibraryEntry
+		}
+	}
+
+	if reflection != nil &&
+		strings.TrimSpace(reflection.LibraryAction) == api.LibraryActionCommit &&
+		effectiveAction == api.LibraryActionNoEntry {
+		guarded = true
+	}
+	return effectiveAction, effectiveEntry, guarded
+}
+
+func keepBaseSkipCopy(phaseName string, run api.RunSummary) string {
+	if run.ComposeDecision != nil && strings.TrimSpace(*run.ComposeDecision) == api.ComposeDecisionKeepBase {
+		return fmt.Sprintf("%s skipped (Compose decision: KEEP_BASE).", phaseName)
+	}
+	return fmt.Sprintf("%s skipped (no candidate diff — kept base harness).", phaseName)
 }
 
 func renderRunsBase(
@@ -340,16 +384,16 @@ func renderRunsFinal(
 ) string {
 	_ = width
 	if detail == nil {
-		if run.ComposeDecision != nil && *run.ComposeDecision == api.ComposeDecisionKeepBase {
-			return theme.Muted.Render("Final rollout skipped (Compose decision: KEEP_BASE).")
+		if isKeepBaseRun(run) {
+			return theme.Muted.Render(keepBaseSkipCopy("Final rollout", run))
 		}
 		return renderStepPendingMessage(api.StepFinalRollout, run.Status, loading, theme)
 	}
 
 	finalRec, hasFinal := api.FindStep(detail.Steps, api.StepFinalRollout)
 	if !hasFinal {
-		if run.ComposeDecision != nil && *run.ComposeDecision == api.ComposeDecisionKeepBase {
-			return theme.Muted.Render("Final rollout skipped (Compose decision: KEEP_BASE).")
+		if isKeepBaseRun(run) {
+			return theme.Muted.Render(keepBaseSkipCopy("Final rollout", run))
 		}
 		return renderStepPendingMessage(api.StepFinalRollout, run.Status, loading, theme)
 	}
@@ -378,47 +422,57 @@ func renderRunsFinal(
 }
 
 func renderBaseVsFinalTable(base *api.RolloutResult, final api.RolloutResult, theme render.Theme) string {
-	var b strings.Builder
-	header := fmt.Sprintf("%-18s %-14s %-14s %s", "METRIC", "BASE", "FINAL", "DELTA")
-	b.WriteString(theme.Label.Render(header))
-	b.WriteString("\n")
-
 	statusBase := "-"
 	if base != nil {
 		statusBase = base.Status
 	}
-	b.WriteString(fmt.Sprintf("%-18s %-14s %-14s %s\n", "Status", statusBase, final.Status, compareStatus(base, final, theme)))
+
+	baseColW := maxInt(14, lipgloss.Width(statusBase)+2)
+	finalColW := maxInt(14, lipgloss.Width(final.Status)+2)
+	rowFmt := fmt.Sprintf("%%-18s %%-%ds %%-%ds %%s", baseColW, finalColW)
+
+	var b strings.Builder
+	header := fmt.Sprintf(rowFmt, "METRIC", "BASE", "FINAL", "DELTA")
+	b.WriteString(theme.Label.Render(header))
+	b.WriteString("\n")
+
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Status", statusBase, final.Status, compareStatus(base, final, theme)))
 
 	if base == nil {
-		b.WriteString(fmt.Sprintf("%-18s %-14s %-14d %s\n", "Turns", "-", final.Metrics.Turns, "-"))
-		b.WriteString(fmt.Sprintf("%-18s %-14s %-14d %s\n", "Tool Calls", "-", final.Metrics.ToolCalls, "-"))
-		b.WriteString(fmt.Sprintf("%-18s %-14s %-14d %s\n", "Tool Errors", "-", final.Metrics.ToolErrors, "-"))
-		b.WriteString(fmt.Sprintf("%-18s %-14s %-14d %s\n", "Hook Blocks", "-", final.Metrics.HookBlocks, "-"))
-		b.WriteString(fmt.Sprintf("%-18s %-14s %-14d %s\n", "Compactions", "-", final.Metrics.CompactionCount, "-"))
-		b.WriteString(fmt.Sprintf(
-			"%-18s %-14s %-14s %s",
-			"Cache Hit Rate",
-			"-",
-			render.FormatPercent(final.Metrics.TokenUsage.CacheHitRate),
-			"-",
-		))
+		b.WriteString(fmt.Sprintf(rowFmt+"\n", "Turns", "-", fmt.Sprintf("%d", final.Metrics.Turns), "-"))
+		b.WriteString(fmt.Sprintf(rowFmt+"\n", "Tool Calls", "-", fmt.Sprintf("%d", final.Metrics.ToolCalls), "-"))
+		b.WriteString(fmt.Sprintf(rowFmt+"\n", "Tool Errors", "-", fmt.Sprintf("%d", final.Metrics.ToolErrors), "-"))
+		b.WriteString(fmt.Sprintf(rowFmt+"\n", "Hook Blocks", "-", fmt.Sprintf("%d", final.Metrics.HookBlocks), "-"))
+		b.WriteString(fmt.Sprintf(rowFmt+"\n", "Compactions", "-", fmt.Sprintf("%d", final.Metrics.CompactionCount), "-"))
+		finalCache := "-"
+		if final.Metrics.TokenUsage.HasUsage() {
+			finalCache = render.FormatPercent(final.Metrics.TokenUsage.CacheHitRate)
+		}
+		b.WriteString(fmt.Sprintf(rowFmt, "Cache Hit Rate", "-", finalCache, "-"))
 		return b.String()
 	}
 
 	bm := base.Metrics
 	fm := final.Metrics
-	b.WriteString(fmt.Sprintf("%-18s %-14d %-14d %s\n", "Turns", bm.Turns, fm.Turns, formatLowerBetterDelta(fm.Turns-bm.Turns, theme)))
-	b.WriteString(fmt.Sprintf("%-18s %-14d %-14d %s\n", "Tool Calls", bm.ToolCalls, fm.ToolCalls, formatNeutralIntDelta(fm.ToolCalls-bm.ToolCalls, theme)))
-	b.WriteString(fmt.Sprintf("%-18s %-14d %-14d %s\n", "Tool Errors", bm.ToolErrors, fm.ToolErrors, formatLowerBetterDelta(fm.ToolErrors-bm.ToolErrors, theme)))
-	b.WriteString(fmt.Sprintf("%-18s %-14d %-14d %s\n", "Hook Blocks", bm.HookBlocks, fm.HookBlocks, formatLowerBetterDelta(fm.HookBlocks-bm.HookBlocks, theme)))
-	b.WriteString(fmt.Sprintf("%-18s %-14d %-14d %s\n", "Compactions", bm.CompactionCount, fm.CompactionCount, formatLowerBetterDelta(fm.CompactionCount-bm.CompactionCount, theme)))
-	b.WriteString(fmt.Sprintf(
-		"%-18s %-14s %-14s %s",
-		"Cache Hit Rate",
-		render.FormatPercent(bm.TokenUsage.CacheHitRate),
-		render.FormatPercent(fm.TokenUsage.CacheHitRate),
-		formatCacheDelta(fm.TokenUsage.CacheHitRate-bm.TokenUsage.CacheHitRate, theme),
-	))
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Turns", fmt.Sprintf("%d", bm.Turns), fmt.Sprintf("%d", fm.Turns), formatLowerBetterDelta(fm.Turns-bm.Turns, theme)))
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Tool Calls", fmt.Sprintf("%d", bm.ToolCalls), fmt.Sprintf("%d", fm.ToolCalls), formatNeutralIntDelta(fm.ToolCalls-bm.ToolCalls, theme)))
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Tool Errors", fmt.Sprintf("%d", bm.ToolErrors), fmt.Sprintf("%d", fm.ToolErrors), formatLowerBetterDelta(fm.ToolErrors-bm.ToolErrors, theme)))
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Hook Blocks", fmt.Sprintf("%d", bm.HookBlocks), fmt.Sprintf("%d", fm.HookBlocks), formatLowerBetterDelta(fm.HookBlocks-bm.HookBlocks, theme)))
+	b.WriteString(fmt.Sprintf(rowFmt+"\n", "Compactions", fmt.Sprintf("%d", bm.CompactionCount), fmt.Sprintf("%d", fm.CompactionCount), formatLowerBetterDelta(fm.CompactionCount-bm.CompactionCount, theme)))
+
+	baseCache := "-"
+	finalCache := "-"
+	cacheDelta := theme.Muted.Render("-")
+	if bm.TokenUsage.HasUsage() {
+		baseCache = render.FormatPercent(bm.TokenUsage.CacheHitRate)
+	}
+	if fm.TokenUsage.HasUsage() {
+		finalCache = render.FormatPercent(fm.TokenUsage.CacheHitRate)
+	}
+	if bm.TokenUsage.HasUsage() && fm.TokenUsage.HasUsage() {
+		cacheDelta = formatCacheDelta(fm.TokenUsage.CacheHitRate-bm.TokenUsage.CacheHitRate, theme)
+	}
+	b.WriteString(fmt.Sprintf(rowFmt, "Cache Hit Rate", baseCache, finalCache, cacheDelta))
 	return b.String()
 }
 
@@ -476,13 +530,16 @@ func renderAttributionsTable(attrs []api.ReflectAttribution, width int, theme re
 	obsBudget := maxInt(20, width-36)
 	for _, a := range attrs {
 		verdict := render.RenderVerdictBadge(a.Verdict, theme)
-		pad := maxInt(1, 13-len(strings.TrimSpace(a.Verdict)))
+		pad := maxInt(1, 13-lipgloss.Width(verdict))
+		idCol := render.TruncateWidth(a.ChangeID, 20)
+		idPad := maxInt(1, 21-lipgloss.Width(idCol))
 		b.WriteString(fmt.Sprintf(
-			"%-20s %s%s%s\n",
-			render.Truncate(a.ChangeID, 20),
+			"%s%s%s%s%s\n",
+			idCol,
+			strings.Repeat(" ", idPad),
 			verdict,
 			strings.Repeat(" ", pad),
-			render.Truncate(render.SingleLine(a.Observation), obsBudget),
+			render.TruncateWidth(render.SingleLine(a.Observation), obsBudget),
 		))
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -517,7 +574,7 @@ func writeDeliverableSummary(b *strings.Builder, r api.RolloutResult, theme rend
 		sort.Strings(names)
 		parts := make([]string, 0, len(names))
 		for _, name := range names {
-			chars := len(r.Artifacts[name])
+			chars := api.UTF16Len(r.Artifacts[name])
 			if meta, ok := r.ArtifactMetadata[name]; ok && meta.Chars > 0 {
 				chars = meta.Chars
 			}
@@ -543,6 +600,10 @@ func writeRolloutDetails(b *strings.Builder, r api.RolloutResult, theme render.T
 }
 
 func writeTokenUsageLine(b *strings.Builder, label string, u api.TokenUsageSummary, theme render.Theme) {
+	if !u.HasUsage() {
+		writeKV(b, label, theme.Muted.Render("- (no token usage recorded)"), theme)
+		return
+	}
 	gauge := render.RenderCacheGauge(u.CacheHitRate, render.DefaultCacheBarWidth, theme)
 	val := fmt.Sprintf(
 		"%s  Prompt:%s Cached:%s Output:%s Thought:%s (calls:%d hit:%d)",

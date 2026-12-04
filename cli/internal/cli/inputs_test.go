@@ -266,6 +266,12 @@ func TestLoadPrompt(t *testing.T) {
 				prompt:        strings.Repeat("a", api.MaxPromptChars+1),
 				promptChanged: true,
 			},
+			{
+				name:              "invalid UTF-8 stdin prompt",
+				promptFile:        "-",
+				promptFileChanged: true,
+				stdin:             string([]byte{0xff, 0xfe, 0xfd}),
+			},
 		}
 
 		for _, tc := range cases {
@@ -280,6 +286,18 @@ func TestLoadPrompt(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("invalid UTF-8 prompt file exits 2", func(t *testing.T) {
+			t.Parallel()
+			badPrompt := filepath.Join(t.TempDir(), "bad.bin")
+			if err := os.WriteFile(badPrompt, []byte{0x80, 0xff, 0xfe}, 0o600); err != nil {
+				t.Fatalf("write bad prompt: %v", err)
+			}
+			_, err := LoadPrompt("", false, badPrompt, true, nil)
+			if err == nil || ExitCode(err) != ExitUsageError {
+				t.Fatalf("expected exit 2 for non-UTF-8 prompt file, got err=%v code=%d", err, ExitCode(err))
+			}
+		})
 	})
 }
 
@@ -439,6 +457,42 @@ func TestCollectInputFilesRecursiveHiddenSymlinkOverrideAndBounds(t *testing.T) 
 		_, err := CollectInputFiles(nil, badDir)
 		if err == nil || ExitCode(err) != ExitUsageError {
 			t.Fatalf("expected exit 2 for invalid filename in --files-dir, got err=%v code=%d", err, ExitCode(err))
+		}
+	})
+
+	t.Run("rejects duplicate --file virtual paths with exit 2", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		fileA := filepath.Join(dir, "a.txt")
+		fileB := filepath.Join(dir, "b.txt")
+		mustWriteFile(t, fileA, "first")
+		mustWriteFile(t, fileB, "second")
+
+		_, err := CollectInputFiles([]string{"dup.txt=" + fileA, "dup.txt=" + fileB}, "")
+		if err == nil || ExitCode(err) != ExitUsageError {
+			t.Fatalf("expected exit 2 for duplicate --file virtual path, got err=%v code=%d", err, ExitCode(err))
+		}
+		if !strings.Contains(err.Error(), "duplicate --file virtual path") {
+			t.Fatalf("unexpected error message: %v", err)
+		}
+	})
+
+	t.Run("rejects non-UTF-8 binary files in --file and --files-dir with exit 2", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		binPath := filepath.Join(dir, "binary.dat")
+		if err := os.WriteFile(binPath, []byte{0xff, 0xfe, 0x00, 0x80}, 0o600); err != nil {
+			t.Fatalf("write binary file: %v", err)
+		}
+
+		_, err := CollectInputFiles([]string{"binary.dat=" + binPath}, "")
+		if err == nil || ExitCode(err) != ExitUsageError {
+			t.Fatalf("expected exit 2 for non-UTF-8 --file, got err=%v code=%d", err, ExitCode(err))
+		}
+
+		_, err = CollectInputFiles(nil, dir)
+		if err == nil || ExitCode(err) != ExitUsageError {
+			t.Fatalf("expected exit 2 for non-UTF-8 --files-dir entry, got err=%v code=%d", err, ExitCode(err))
 		}
 	})
 }

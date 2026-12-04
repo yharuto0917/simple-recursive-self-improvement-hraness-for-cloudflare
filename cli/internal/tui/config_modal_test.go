@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
 )
@@ -136,6 +137,50 @@ func TestConfigModalOpenEditSaveAndHeaderUpdate(t *testing.T) {
 	for _, want := range []string{"S:gemini-2.5-pro", "I:gemini-2.5-flash", "T:18", "Config updated:"} {
 		if !strings.Contains(afterView, want) {
 			t.Errorf("dashboard after config save missing %q:\n%s", want, afterView)
+		}
+	}
+}
+
+func TestConfigModalWidthPersistsAcrossUpdateAnd40x14Clamp(t *testing.T) {
+	initialCfg := api.DomainConfigResponse{
+		Domain: "demo",
+		Defaults: api.RunConfig{
+			SolverModel:   "gemini-2.5-flash",
+			ImproverModel: "gemini-2.5-pro",
+			MaxToolTurns:  12,
+		},
+		Effective: api.RunConfig{
+			SolverModel:   "gemini-2.5-flash",
+			ImproverModel: "gemini-2.5-pro",
+			MaxToolTurns:  12,
+		},
+	}
+
+	m := seededConfigModel(t, &mockClient{}, initialCfg)
+	wideInputW := m.configModal.InputWidth()
+
+	// Resize to 50x20 -> Update() persists smaller input width
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 50, Height: 20})
+	narrowInputW := m.configModal.InputWidth()
+	if narrowInputW >= wideInputW {
+		t.Fatalf("expected ConfigModal input width to shrink on resize 120x40 -> 50x20 (wide=%d, narrow=%d)", wideInputW, narrowInputW)
+	}
+	m, _ = updateModel(t, m, keyChar('m'))
+	_ = m.View()
+	if m.configModal.InputWidth() != narrowInputW {
+		t.Fatalf("expected ConfigModal input width to persist across View() calls, got %d vs %d", m.configModal.InputWidth(), narrowInputW)
+	}
+
+	// Narrowest supported 40x14 terminal: modal must fit strictly inside 40 cols and 14 rows.
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 40, Height: 14})
+	content := m.View().Content
+	lines := strings.Split(content, "\n")
+	if len(lines) != 14 {
+		t.Fatalf("expected 40x14 config modal height == 14, got %d:\n%s", len(lines), stripANSI(content))
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > 40 {
+			t.Errorf("40x14 config modal line %d exceeds 40 cols (got %d): %q", i, lw, stripANSI(line))
 		}
 	}
 }
@@ -302,7 +347,7 @@ func TestConfigModalClientSideValidationErrors(t *testing.T) {
 	}
 }
 
-func TestConfigModalEscCancelAndServerError(t *testing.T) {
+func TestConfigModalEscCancelSeqRaceAndServerErrorBlinkResume(t *testing.T) {
 	initialCfg := api.DomainConfigResponse{
 		Domain: "demo",
 		Defaults: api.RunConfig{
@@ -317,7 +362,6 @@ func TestConfigModalEscCancelAndServerError(t *testing.T) {
 		},
 	}
 
-	// Esc cancels without calling PatchConfig
 	client := &mockClient{
 		patchConfigFn: func(_ context.Context, _ string, _ api.ConfigPatchRequest) (api.DomainConfigResponse, error) {
 			return api.DomainConfigResponse{}, &api.APIError{StatusCode: 400, Code: api.ErrCodeInvalidRequest, Message: "rejected by server"}
@@ -325,6 +369,7 @@ func TestConfigModalEscCancelAndServerError(t *testing.T) {
 	}
 	m := seededConfigModel(t, client, initialCfg)
 
+	// 1. Esc cancels without calling PatchConfig
 	m, _ = updateModel(t, m, keyChar('m'))
 	m = typeText(t, m, "gemini-2.5-pro")
 	m, cmd := updateModel(t, m, keySpecial(tea.KeyEsc))
@@ -335,17 +380,42 @@ func TestConfigModalEscCancelAndServerError(t *testing.T) {
 		t.Fatalf("expected modal closed after Esc")
 	}
 
-	// Server error keeps modal open with error text and does not crash
+	// 2. Seq race guard: submit -> Esc while in-flight -> delayed configPatchedMsg is DROPPED!
+	m, _ = updateModel(t, m, keyChar('m'))
+	m = typeText(t, m, "gemini-2.5-pro")
+	m, _ = updateModel(t, m, keySpecial(tea.KeyEnter))
+	stalePatchSeq := m.configPatchSeq
+	m, _ = updateModel(t, m, keySpecial(tea.KeyEsc)) // increments configPatchSeq
+	m, _ = updateModel(t, m, configPatchedMsg{
+		seq: stalePatchSeq,
+		resp: api.DomainConfigResponse{
+			Domain: "demo",
+			Effective: api.RunConfig{
+				SolverModel:   "stale-should-be-dropped",
+				ImproverModel: "gemini-2.5-pro",
+				MaxToolTurns:  12,
+			},
+		},
+	})
+	if m.config.Effective.SolverModel == "stale-should-be-dropped" || m.toastMsg != "" {
+		t.Fatalf("expected stale patch response after Esc to be dropped, got model=%q toast=%q", m.config.Effective.SolverModel, m.toastMsg)
+	}
+
+	// 3. Server error keeps modal open, displays error, AND returns focus/blink cmd to resume cursor blinking.
 	m, _ = updateModel(t, m, keyChar('m'))
 	m = typeText(t, m, "gemini-2.5-pro")
 	m, submitCmd := updateModel(t, m, keySpecial(tea.KeyEnter))
+	var errFollowUp tea.Cmd
 	for _, msg := range collectCmdMsgs(submitCmd) {
-		m, _ = updateModel(t, m, msg)
+		m, errFollowUp = updateModel(t, m, msg)
 	}
 	if !m.configModal.IsOpen() {
 		t.Fatalf("expected modal to remain open on server PatchConfig error")
 	}
 	if !strings.Contains(m.View().Content, "rejected by server") {
 		t.Errorf("expected server error displayed inside modal:\n%s", m.View().Content)
+	}
+	if errFollowUp == nil {
+		t.Errorf("expected non-nil focus/blink tea.Cmd returned after server error to resume cursor blinking")
 	}
 }

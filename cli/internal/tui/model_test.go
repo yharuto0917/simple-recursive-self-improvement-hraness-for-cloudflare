@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
 )
@@ -258,7 +259,8 @@ func TestModelWindowSizeResponsiveLayout(t *testing.T) {
 		}
 	}
 
-	// Verify 80-col header also preserves T:<turns> with a longer domain name ("cli-e2e") in both IDLE and LIVE modes.
+	// Verify 80-col header preserves T:<turns> with longer domain ("cli-e2e") in IDLE & LIVE modes,
+	// and LIVE label retains LiveBadge styling without nested ANSI reset corruption.
 	for _, isLive := range []bool{false, true} {
 		h := RenderHeader(HeaderData{
 			Domain:        "cli-e2e",
@@ -279,6 +281,9 @@ func TestModelWindowSizeResponsiveLayout(t *testing.T) {
 		if !strings.Contains(hLine1, "T:10") {
 			t.Errorf("80-col cli-e2e header (isLive=%t) clipped T:10: %q", isLive, hLine1)
 		}
+		if isLive && !strings.Contains(h, m.theme.LiveBadge.Render("LIVE 2s")) {
+			t.Errorf("expected LIVE 2s to retain LiveBadge styling separately from spinner: %q", h)
+		}
 	}
 
 	// BackgroundColorMsg updates theme cleanly without panic
@@ -288,7 +293,76 @@ func TestModelWindowSizeResponsiveLayout(t *testing.T) {
 	}
 }
 
-func TestModelTabNavigationFocusAndHelpOverlay(t *testing.T) {
+func TestModelFullFrameExactHeightAndIntactBottomBorders(t *testing.T) {
+	summary, detail := buildFullRunDetailFixture(t)
+	summary.EffectiveConfig = api.RunConfig{
+		SolverModel:   "gemini-2.5-pro-preview-experimental-05-06",
+		ImproverModel: "gemini-2.5-flash-preview-experimental-05-06",
+		MaxToolTurns:  24,
+	}
+	detail.RunSummary = summary
+
+	client := &mockClient{}
+	m := NewModel(client, Options{Domain: "cli-e2e"})
+	m.now = fixedClock()
+
+	m, _ = updateModel(t, m, runsLoadedMsg{
+		seq:      m.runsSeq,
+		resp:     api.RunListResponse{Domain: "cli-e2e", Count: 1, Runs: []api.RunSummary{summary}},
+		loadedAt: fixedClock()(),
+	})
+	m, _ = updateModel(t, m, runDetailLoadedMsg{
+		seq:      m.runDetailSeq,
+		runID:    summary.RunID,
+		resp:     detail,
+		loadedAt: fixedClock()(),
+	})
+
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"wide 120x36", 120, 36},
+		{"narrow 80x30", 80, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mSized, _ := updateModel(t, m, tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			content := mSized.View().Content
+			lines := strings.Split(content, "\n")
+			if len(lines) != tc.h {
+				t.Fatalf("expected exact line count %d, got %d:\n%s", tc.h, len(lines), stripANSI(content))
+			}
+			for i, line := range lines {
+				if lw := lipgloss.Width(line); lw > tc.w {
+					t.Errorf("line %d exceeds terminal width %d (got %d): %q", i, tc.w, lw, stripANSI(line))
+				}
+			}
+			bottomBorderLine := stripANSI(lines[tc.h-2])
+			if !strings.Contains(bottomBorderLine, "╰") || !strings.Contains(bottomBorderLine, "╯") {
+				t.Errorf("expected intact pane bottom border on row %d (above footer), got: %q", tc.h-2, bottomBorderLine)
+			}
+		})
+	}
+}
+
+func TestModelHelpOverlayNarrow40x14Clamped(t *testing.T) {
+	client := &mockClient{}
+	m := NewModel(client, Options{Domain: "demo"})
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 40, Height: 14})
+	m, _ = updateModel(t, m, keyChar('?'))
+
+	lines := strings.Split(m.View().Content, "\n")
+	if len(lines) != 14 {
+		t.Fatalf("expected 40x14 help overlay height == 14, got %d", len(lines))
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > 40 {
+			t.Errorf("40x14 help overlay line %d exceeds 40 cols (got %d): %q", i, lw, stripANSI(line))
+		}
+	}
+}
+
+func TestModelTabNavigationFocusHelpAndQuitCancelsContext(t *testing.T) {
 	run1 := api.RunSummary{
 		RunID:              "run_11111111-1111-1111-1111-111111111111",
 		TaskID:             "task-alpha",
@@ -394,7 +468,10 @@ func TestModelTabNavigationFocusAndHelpOverlay(t *testing.T) {
 		t.Fatalf("expected showHelp=false after Esc")
 	}
 
-	// Quit via 'q' and 'Ctrl+c'
+	// Quit via 'q' cancels baseCtx and returns tea.Quit
+	runCtx1, cancel1 := context.WithCancel(context.Background())
+	m.baseCtx = runCtx1
+	m.cancel = cancel1
 	_, quitCmd := updateModel(t, m, keyChar('q'))
 	if quitCmd == nil {
 		t.Fatalf("expected quit cmd on 'q'")
@@ -402,12 +479,23 @@ func TestModelTabNavigationFocusAndHelpOverlay(t *testing.T) {
 	if _, ok := quitCmd().(tea.QuitMsg); !ok {
 		t.Fatalf("expected tea.QuitMsg on 'q'")
 	}
+	if !errors.Is(runCtx1.Err(), context.Canceled) {
+		t.Fatalf("expected 'q' to cancel in-flight request context, got err=%v", runCtx1.Err())
+	}
+
+	// Quit via 'Ctrl+c' also cancels baseCtx
+	runCtx2, cancel2 := context.WithCancel(context.Background())
+	m.baseCtx = runCtx2
+	m.cancel = cancel2
 	_, ctrlCCmd := updateModel(t, m, keyCtrl('c'))
 	if ctrlCCmd == nil {
 		t.Fatalf("expected quit cmd on Ctrl+c")
 	}
 	if _, ok := ctrlCCmd().(tea.QuitMsg); !ok {
 		t.Fatalf("expected tea.QuitMsg on Ctrl+c")
+	}
+	if !errors.Is(runCtx2.Err(), context.Canceled) {
+		t.Fatalf("expected Ctrl+c to cancel in-flight request context, got err=%v", runCtx2.Err())
 	}
 }
 
@@ -594,6 +682,106 @@ func TestModelPollingReqSeqAndTerminalAutoRefresh(t *testing.T) {
 	}
 }
 
+func TestModelPerResourceErrorsNoDuplicateFetchNoStuckLoadingAndOutOfTop20InitialRun(t *testing.T) {
+	run1ID := "run_11111111-1111-1111-1111-111111111111"
+	run2ID := "run_22222222-2222-2222-2222-222222222222"
+	runOldID := "run_99999999-9999-9999-9999-999999999999"
+
+	run1 := api.RunSummary{RunID: run1ID, TaskID: "first", Status: api.RunStatusCompleted, Timestamps: api.RunTimestamps{CreatedAt: "2026-04-12T10:00:00Z"}}
+	run2 := api.RunSummary{RunID: run2ID, TaskID: "second", Status: api.RunStatusCompleted, Timestamps: api.RunTimestamps{CreatedAt: "2026-04-12T11:00:00Z"}}
+	runOld := api.RunSummary{RunID: runOldID, TaskID: "older-run-25", Status: api.RunStatusCompleted, Timestamps: api.RunTimestamps{CreatedAt: "2026-04-10T10:00:00Z"}}
+
+	// 1. Per-resource error isolation: harness success must NOT clear active runs error.
+	client := &mockClient{}
+	m := NewModel(client, Options{Domain: "demo"})
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	m, _ = updateModel(t, m, runsLoadedMsg{seq: m.runsSeq, err: errors.New("runs endpoint timeout")})
+	m, _ = updateModel(t, m, harnessLoadedMsg{
+		seq:  m.harnessSeq,
+		resp: api.HarnessResponse{Domain: "demo", Current: api.CurrentHarnessInfo{Version: 1}},
+	})
+	if !strings.Contains(stripANSI(m.View().Content), "runs endpoint timeout") {
+		t.Fatalf("harness success should NOT erase active runs error; footer got:\n%s", stripANSI(m.View().Content))
+	}
+	// When runs succeeds, runs error clears cleanly.
+	m, _ = updateModel(t, m, runsLoadedMsg{
+		seq:  m.runsSeq,
+		resp: api.RunListResponse{Domain: "demo", Count: 2, Runs: []api.RunSummary{run1, run2}},
+	})
+	if m.activeError() != "" {
+		t.Fatalf("expected activeError empty after runs recovered, got %q", m.activeError())
+	}
+
+	// 2. No duplicate initial GetRun when InitialRunID is already in flight from Init().
+	clientDup := &mockClient{}
+	mDup := NewModel(clientDup, Options{Domain: "demo", InitialRunID: run2ID})
+	// Simulate Init() having fired GetRun(run2ID) (mDup.inFlightDetailRunID == run2ID) and runsLoadedMsg arriving BEFORE runDetailLoadedMsg.
+	mDup, afterRunsCmd := updateModel(t, mDup, runsLoadedMsg{
+		seq:      mDup.runsSeq,
+		resp:     api.RunListResponse{Domain: "demo", Count: 2, Runs: []api.RunSummary{run1, run2}},
+		loadedAt: fixedClock()(),
+	})
+	for _, msg := range collectCmdMsgs(afterRunsCmd) {
+		mDup, _ = updateModel(t, mDup, msg)
+	}
+	if clientDup.getRunCalls != 0 {
+		t.Fatalf("expected ZERO duplicate GetRun calls while initial detail is in flight, got %d", clientDup.getRunCalls)
+	}
+
+	// 3. No stuck loading indicator when stale runDetailLoadedMsg is dropped.
+	mStale := NewModel(&mockClient{}, Options{Domain: "demo"})
+	mStale, _ = updateModel(t, mStale, runsLoadedMsg{
+		seq:  mStale.runsSeq,
+		resp: api.RunListResponse{Domain: "demo", Count: 2, Runs: []api.RunSummary{run1, run2}},
+	})
+	staleSeq := mStale.runDetailSeq // run1 fetch in flight
+	// Immediately move selection to run2 -> runDetailSeq increments, run2 in flight.
+	mStale, _ = updateModel(t, mStale, keyChar('j'))
+	// Now stale response for run1 arrives and is dropped; loadingDetail[run1] must be false!
+	mStale, _ = updateModel(t, mStale, runDetailLoadedMsg{seq: staleSeq, runID: run1ID})
+	if mStale.runsTab.IsLoadingDetail(run1ID) {
+		t.Fatalf("expected loadingDetail[%s] cleared when stale response dropped", run1ID)
+	}
+
+	// 4. pendingInitialRunID outside top 20: clears pendingInitialRunID after first runsLoadedMsg,
+	// keeps already-fetched initial run detail visible until user switches selection.
+	clientOld := &mockClient{}
+	mOld := NewModel(clientOld, Options{Domain: "demo", InitialRunID: runOldID})
+	mOld, _ = updateModel(t, mOld, tea.WindowSizeMsg{Width: 120, Height: 36})
+	// Deliver detail for runOld first
+	mOld, _ = updateModel(t, mOld, runDetailLoadedMsg{
+		seq:   mOld.runDetailSeq,
+		runID: runOldID,
+		resp: api.RunDetailResponse{
+			RunSummary: runOld,
+			Deliverable: &api.RolloutResult{
+				Status:       api.RolloutStatusSubmitted,
+				Submitted:    true,
+				FinalSummary: strPtr("OLDER_RUN_DETAIL_VISIBLE"),
+			},
+		},
+		loadedAt: fixedClock()(),
+	})
+	// Now runsLoadedMsg arrives with top 20 runs that do NOT contain runOldID
+	mOld, _ = updateModel(t, mOld, runsLoadedMsg{
+		seq:      mOld.runsSeq,
+		resp:     api.RunListResponse{Domain: "demo", Count: 2, Runs: []api.RunSummary{run1, run2}},
+		loadedAt: fixedClock()(),
+	})
+	if mOld.pendingInitialRunID != "" {
+		t.Fatalf("expected pendingInitialRunID cleared after first runsLoadedMsg, got %q", mOld.pendingInitialRunID)
+	}
+	if !strings.Contains(stripANSI(mOld.View().Content), "OLDER_RUN_DETAIL_VISIBLE") {
+		t.Fatalf("expected already-fetched out-of-top-20 initial run detail to stay visible until manual navigation")
+	}
+	// User manually moves selection -> switches cleanly to list run
+	mOld, _ = updateModel(t, mOld, keyChar('j'))
+	if mOld.runsTab.SelectedRunID() == runOldID {
+		t.Fatalf("expected manual selection move to unpin initial run and select list item")
+	}
+}
+
 func TestModelAPIErrorNonCrashingAndRetry(t *testing.T) {
 	run1 := api.RunSummary{
 		RunID:      "run_33333333-3333-3333-3333-333333333333",
@@ -636,13 +824,13 @@ func TestModelAPIErrorNonCrashingAndRetry(t *testing.T) {
 		t.Errorf("expected error message in footer, got:\n%s", view)
 	}
 
-	// Simulate network error on harness load too
+	// Simulate network error on harness load too (does not crash)
 	m, _ = updateModel(t, m, harnessLoadedMsg{
 		seq: m.harnessSeq,
 		err: errors.New("connection refused"),
 	})
-	if !strings.Contains(m.View().Content, "connection refused") {
-		t.Errorf("expected harness API error in footer")
+	if m.errs[errKeyHarness] != "connection refused" {
+		t.Errorf("expected harness error recorded in per-resource error map")
 	}
 
 	// Retry via 'r' clears error once response succeeds
@@ -653,8 +841,8 @@ func TestModelAPIErrorNonCrashingAndRetry(t *testing.T) {
 		}
 		m, _ = updateModel(t, m, msg)
 	}
-	if m.errMsg != "" {
-		t.Fatalf("expected errMsg to clear after successful retry, got %q", m.errMsg)
+	if m.activeError() != "" {
+		t.Fatalf("expected activeError to clear after successful retry, got %q", m.activeError())
 	}
 }
 
@@ -687,7 +875,7 @@ func TestModelInitInitialRunIDAndViewportScrolling(t *testing.T) {
 	m.now = fixedClock()
 	m.toastDuration = time.Millisecond
 
-	// Init triggers initial fetch for runs, harness (with IncludeHarness=true), library, config, and InitialRunID detail.
+	// Init triggers initial fetch for runs, harness (with IncludeHarness=true), library, config, and InitialRunID detail (exactly once).
 	initCmd := m.Init()
 	for _, msg := range collectCmdMsgs(initCmd) {
 		m, _ = updateModel(t, m, msg)
@@ -695,9 +883,9 @@ func TestModelInitInitialRunIDAndViewportScrolling(t *testing.T) {
 	if m.runsTab.SelectedRunID() != run2ID {
 		t.Fatalf("expected InitialRunID %s selected after Init, got %s", run2ID, m.runsTab.SelectedRunID())
 	}
-	if client.listRunsCalls != 1 || client.getHarnessCalls != 1 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
-		t.Fatalf("unexpected Init API calls: runs=%d harness=%d lib=%d cfg=%d",
-			client.listRunsCalls, client.getHarnessCalls, client.listLibraryCalls, client.getConfigCalls)
+	if client.listRunsCalls != 1 || client.getRunCalls != 1 || client.getHarnessCalls != 1 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
+		t.Fatalf("unexpected Init API calls: runs=%d detail=%d harness=%d lib=%d cfg=%d",
+			client.listRunsCalls, client.getRunCalls, client.getHarnessCalls, client.listLibraryCalls, client.getConfigCalls)
 	}
 	if len(client.getHarnessOpts) == 0 || !client.getHarnessOpts[0].IncludeHarness {
 		t.Fatalf("expected initial GetHarness to set IncludeHarness=true")

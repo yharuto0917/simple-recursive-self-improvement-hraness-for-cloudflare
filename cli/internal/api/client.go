@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -187,6 +188,21 @@ func doJSON[Res apiResponse](
 	return out, nil
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	valid := strings.ToValidUTF8(s, "\ufffd")
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(valid) <= maxBytes {
+		return valid
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(valid[cut]) {
+		cut--
+	}
+	return valid[:cut] + "..."
+}
+
 func parseAPIError(statusCode int, body []byte) *APIError {
 	var parsed APIErrorResponse
 	if err := json.Unmarshal(body, &parsed); err == nil && (parsed.Error.Code != "" || parsed.Error.Message != "") {
@@ -197,10 +213,7 @@ func parseAPIError(statusCode int, body []byte) *APIError {
 		}
 	}
 
-	preview := strings.TrimSpace(string(body))
-	if len(preview) > maxErrorPreviewBytes {
-		preview = preview[:maxErrorPreviewBytes] + "..."
-	}
+	preview := strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(string(body)), maxErrorPreviewBytes))
 	if preview == "" {
 		preview = http.StatusText(statusCode)
 		if preview == "" {

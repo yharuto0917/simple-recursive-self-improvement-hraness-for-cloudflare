@@ -41,15 +41,18 @@ type RunsTab struct {
 	loaded            bool
 	selected          int
 	listOffset        int
+	pinnedRunID       string
 	details           map[string]api.RunDetailResponse
 	loadingDetail     map[string]bool
 	subTab            RunsSubTab
 	viewport          viewport.Model
+	listInnerWidth    int
+	listInnerHeight   int
 	detailInnerWidth  int
 	detailInnerHeight int
+	topHeader         string
 	theme             render.Theme
 	spinnerView       string
-	topHeaderCache    string
 }
 
 // NewRunsTab initializes the Runs tab with a soft-wrapping viewport.
@@ -61,6 +64,8 @@ func NewRunsTab(theme render.Theme) RunsTab {
 		loadingDetail:     make(map[string]bool),
 		subTab:            RunsSubOverview,
 		viewport:          vp,
+		listInnerWidth:    36,
+		listInnerHeight:   20,
 		detailInnerWidth:  60,
 		detailInnerHeight: 20,
 		theme:             theme,
@@ -74,24 +79,56 @@ func (t *RunsTab) SetTheme(theme render.Theme) {
 	t.syncViewportContent(false)
 }
 
-// SetSpinnerView updates the current active spinner frame rendered in the 6-step bar.
+// SetSpinnerView updates the active spinner frame and refreshes only the top header.
 func (t *RunsTab) SetSpinnerView(frame string) {
 	trimmed := strings.TrimSpace(frame)
-	if trimmed != "" {
-		t.spinnerView = trimmed
+	if trimmed == "" || trimmed == t.spinnerView {
+		return
 	}
+	t.spinnerView = trimmed
+	t.syncTopHeaderOnly()
 }
 
-// SetSize updates inner dimensions for the detail pane and resizes the viewport.
-func (t *RunsTab) SetSize(detailInnerW, detailInnerH int) {
+// SetSize persists inner list and detail dimensions, clamps list scroll offset, and resizes the viewport.
+func (t *RunsTab) SetSize(listInnerW, listInnerH, detailInnerW, detailInnerH int) {
+	t.listInnerWidth = maxInt(1, listInnerW)
+	t.listInnerHeight = maxInt(1, listInnerH)
 	t.detailInnerWidth = maxInt(1, detailInnerW)
 	t.detailInnerHeight = maxInt(1, detailInnerH)
+	t.clampListOffset()
 	t.syncViewportContent(false)
 }
 
+// PinInitialRun keeps an initial run ID visible (even if outside the top 20 list)
+// until the run appears in the list, fails to load, or the user manually moves selection.
+func (t *RunsTab) PinInitialRun(runID string) {
+	t.pinnedRunID = runID
+	if runID != "" {
+		t.syncViewportContent(true)
+	}
+}
+
+// ClearPinnedRun clears the out-of-list pinned run and refreshes the detail pane.
+func (t *RunsTab) ClearPinnedRun() {
+	if t.pinnedRunID == "" {
+		return
+	}
+	t.pinnedRunID = ""
+	t.syncViewportContent(true)
+}
+
 // SetRuns replaces the runs list while preserving selection (or selecting preferredRunID if found).
-// Returns the currently selected runID and whether the selected runID changed.
+// Returns the currently selected runID, whether the selected runID changed, and whether preferredRunID was matched.
 func (t *RunsTab) SetRuns(runs []api.RunSummary, preferredRunID string) (string, bool) {
+	return t.setRunsInternal(runs, preferredRunID, "", false)
+}
+
+// SetRunsAndPrepareLoading coalesces updating the runs list and marking a loading state into a single viewport rebuild.
+func (t *RunsTab) SetRunsAndPrepareLoading(runs []api.RunSummary, preferredRunID string, inFlightRunID string) (string, bool) {
+	return t.setRunsInternal(runs, preferredRunID, inFlightRunID, true)
+}
+
+func (t *RunsTab) setRunsInternal(runs []api.RunSummary, preferredRunID string, inFlightRunID string, coalesceLoading bool) (string, bool) {
 	prevID := t.SelectedRunID()
 	t.runs = make([]api.RunSummary, len(runs))
 	copy(t.runs, runs)
@@ -100,8 +137,9 @@ func (t *RunsTab) SetRuns(runs []api.RunSummary, preferredRunID string) (string,
 	if len(t.runs) == 0 {
 		t.selected = 0
 		t.listOffset = 0
-		t.syncViewportContent(true)
-		return "", prevID != ""
+		curID := t.SelectedRunID()
+		t.syncViewportContent(curID != prevID)
+		return curID, curID != prevID
 	}
 
 	nextIdx := -1
@@ -109,10 +147,30 @@ func (t *RunsTab) SetRuns(runs []api.RunSummary, preferredRunID string) (string,
 		for i, r := range t.runs {
 			if r.RunID == preferredRunID {
 				nextIdx = i
+				t.pinnedRunID = ""
 				break
 			}
 		}
 	}
+
+	// If pinnedRunID is active and still outside the list, keep displaying its detail until manual navigation.
+	if nextIdx < 0 && t.pinnedRunID != "" {
+		for i, r := range t.runs {
+			if r.RunID == t.pinnedRunID {
+				nextIdx = i
+				t.pinnedRunID = ""
+				break
+			}
+		}
+		if nextIdx < 0 {
+			// Still pinned outside top-N; keep list cursor at 0 without discarding pinned detail.
+			t.selected = 0
+			t.clampListOffset()
+			t.syncViewportContent(false)
+			return t.pinnedRunID, t.pinnedRunID != prevID
+		}
+	}
+
 	if nextIdx < 0 && prevID != "" {
 		for i, r := range t.runs {
 			if r.RunID == prevID {
@@ -129,13 +187,17 @@ func (t *RunsTab) SetRuns(runs []api.RunSummary, preferredRunID string) (string,
 	}
 
 	t.selected = nextIdx
+	t.clampListOffset()
 	curID := t.runs[t.selected].RunID
 	changed := curID != prevID
+	if coalesceLoading && curID != "" && !t.HasDetail(curID) && inFlightRunID == curID {
+		t.loadingDetail[curID] = true
+	}
 	t.syncViewportContent(changed)
 	return curID, changed
 }
 
-// SetDetail caches a loaded RunDetailResponse and refreshes the viewport if it matches selection.
+// SetDetail caches a loaded RunDetailResponse, clears its loading flag, and rebuilds the viewport once if selected.
 func (t *RunsTab) SetDetail(runID string, detail api.RunDetailResponse) {
 	t.details[runID] = detail
 	delete(t.loadingDetail, runID)
@@ -145,25 +207,38 @@ func (t *RunsTab) SetDetail(runID string, detail api.RunDetailResponse) {
 }
 
 // SetLoadingDetail marks whether a detail fetch for runID is currently in progress.
+// Avoids redundant viewport rebuilds when cached detail already exists or state did not change.
 func (t *RunsTab) SetLoadingDetail(runID string, loading bool) {
+	prev := t.loadingDetail[runID]
 	if loading {
 		t.loadingDetail[runID] = true
 	} else {
 		delete(t.loadingDetail, runID)
 	}
-	if t.SelectedRunID() == runID {
+	if prev != loading && t.SelectedRunID() == runID && !t.HasDetail(runID) {
 		t.syncViewportContent(false)
 	}
 }
 
+// IsLoadingDetail reports whether runID currently has an active loading indicator.
+func (t RunsTab) IsLoadingDetail(runID string) bool {
+	return t.loadingDetail[runID]
+}
+
 // HasDetail reports whether a RunDetailResponse is cached for runID.
-func (t *RunsTab) HasDetail(runID string) bool {
+func (t RunsTab) HasDetail(runID string) bool {
 	_, ok := t.details[runID]
 	return ok
 }
 
-// SelectedRun returns the currently highlighted RunSummary, if present.
-func (t *RunsTab) SelectedRun() (api.RunSummary, bool) {
+// SelectedRun returns the currently active RunSummary (including an out-of-list pinned initial run).
+func (t RunsTab) SelectedRun() (api.RunSummary, bool) {
+	if t.pinnedRunID != "" {
+		if d, ok := t.details[t.pinnedRunID]; ok {
+			return d.RunSummary, true
+		}
+		return api.RunSummary{RunID: t.pinnedRunID, TaskID: t.pinnedRunID}, true
+	}
 	if len(t.runs) == 0 || t.selected < 0 || t.selected >= len(t.runs) {
 		return api.RunSummary{}, false
 	}
@@ -171,7 +246,7 @@ func (t *RunsTab) SelectedRun() (api.RunSummary, bool) {
 }
 
 // SelectedRunID returns the RunID of the selected run, or empty string when none exist.
-func (t *RunsTab) SelectedRunID() string {
+func (t RunsTab) SelectedRunID() string {
 	r, ok := t.SelectedRun()
 	if !ok {
 		return ""
@@ -180,7 +255,7 @@ func (t *RunsTab) SelectedRunID() string {
 }
 
 // IsSelectedActive reports whether the currently selected run is queued or running.
-func (t *RunsTab) IsSelectedActive() bool {
+func (t RunsTab) IsSelectedActive() bool {
 	r, ok := t.SelectedRun()
 	if !ok {
 		return false
@@ -191,8 +266,20 @@ func (t *RunsTab) IsSelectedActive() bool {
 // MoveSelection moves the runs list cursor by delta and reports (selectedRunID, changed).
 func (t *RunsTab) MoveSelection(delta int) (string, bool) {
 	if len(t.runs) == 0 {
-		return "", false
+		return t.SelectedRunID(), false
 	}
+	if t.pinnedRunID != "" {
+		t.pinnedRunID = ""
+		next := 0
+		if delta > 0 && len(t.runs) > 1 {
+			next = minInt(delta, len(t.runs)-1)
+		}
+		t.selected = next
+		t.clampListOffset()
+		t.syncViewportContent(true)
+		return t.runs[t.selected].RunID, true
+	}
+
 	prev := t.selected
 	next := prev + delta
 	if next < 0 {
@@ -202,6 +289,7 @@ func (t *RunsTab) MoveSelection(delta int) (string, bool) {
 		next = len(t.runs) - 1
 	}
 	t.selected = next
+	t.clampListOffset()
 	changed := next != prev
 	if changed {
 		t.syncViewportContent(true)
@@ -209,8 +297,40 @@ func (t *RunsTab) MoveSelection(delta int) (string, bool) {
 	return t.runs[t.selected].RunID, changed
 }
 
+// ListOffset returns the current scroll window start index (for testing/inspection).
+func (t RunsTab) ListOffset() int {
+	return t.listOffset
+}
+
+func (t *RunsTab) clampListOffset() {
+	if len(t.runs) == 0 {
+		t.listOffset = 0
+		return
+	}
+	maxVisible := visibleListItemCount(t.listInnerHeight)
+	if t.selected < t.listOffset {
+		t.listOffset = t.selected
+	}
+	if t.selected >= t.listOffset+maxVisible {
+		t.listOffset = t.selected - maxVisible + 1
+	}
+	maxOffset := maxInt(0, len(t.runs)-maxVisible)
+	if t.listOffset > maxOffset {
+		t.listOffset = maxOffset
+	}
+	if t.listOffset < 0 {
+		t.listOffset = 0
+	}
+}
+
+func visibleListItemCount(innerH int) int {
+	availRows := maxInt(2, innerH-1)
+	const rowsPerItem = 2
+	return maxInt(1, availRows/rowsPerItem)
+}
+
 // SubTab returns the currently active Runs detail subtab.
-func (t *RunsTab) SubTab() RunsSubTab {
+func (t RunsTab) SubTab() RunsSubTab {
 	return t.subTab
 }
 
@@ -264,39 +384,33 @@ func (t *RunsTab) HalfPageDown() {
 	t.viewport.HalfPageDown()
 }
 
-// RenderList renders the left/top Runs list pane content.
-func (t *RunsTab) RenderList(innerW, innerH int) string {
+// RenderList renders the left/top Runs list pane content purely without mutating state.
+func (t RunsTab) RenderList(innerW, innerH int) string {
 	var b strings.Builder
-	b.WriteString(t.theme.SectionTitle.Render(fmt.Sprintf("Runs (%d)", len(t.runs))))
+	b.WriteString(t.theme.SectionTitle.Render(render.TruncateWidth(fmt.Sprintf("Runs (%d)", len(t.runs)), innerW)))
 	b.WriteString("\n")
 
 	if !t.loaded {
-		b.WriteString(t.theme.Muted.Render("Loading runs..."))
+		b.WriteString(t.theme.Muted.Render(render.TruncateWidth("Loading runs...", innerW)))
 		return b.String()
 	}
 	if len(t.runs) == 0 {
-		b.WriteString(t.theme.Muted.Render("No runs found."))
+		b.WriteString(t.theme.Muted.Render(render.TruncateWidth("No runs found.", innerW)))
 		return b.String()
 	}
 
-	availRows := maxInt(2, innerH-1)
-	const rowsPerItem = 2
-	maxVisible := maxInt(1, availRows/rowsPerItem)
-
-	if t.selected < t.listOffset {
-		t.listOffset = t.selected
+	maxVisible := visibleListItemCount(innerH)
+	start := t.listOffset
+	if start < 0 {
+		start = 0
 	}
-	if t.selected >= t.listOffset+maxVisible {
-		t.listOffset = t.selected - maxVisible + 1
+	if start >= len(t.runs) {
+		start = maxInt(0, len(t.runs)-1)
 	}
-	if t.listOffset < 0 {
-		t.listOffset = 0
-	}
-
-	end := minInt(len(t.runs), t.listOffset+maxVisible)
-	for i := t.listOffset; i < end; i++ {
+	end := minInt(len(t.runs), start+maxVisible)
+	for i := start; i < end; i++ {
 		r := t.runs[i]
-		isSelected := i == t.selected
+		isSelected := t.pinnedRunID == "" && i == t.selected
 		line1, line2 := formatRunListItem(r, innerW, isSelected, t.theme)
 		b.WriteString(line1)
 		b.WriteString("\n")
@@ -317,11 +431,15 @@ func formatRunListItem(r api.RunSummary, innerW int, selected bool, theme render
 		prefix = "▸ "
 	}
 
-	taskBudget := maxInt(6, innerW-len(prefix)-2-lipgloss.Width(verStr)-2)
-	taskLabel := render.Truncate(r.TaskID, taskBudget)
+	prefixW := lipgloss.Width(prefix)
+	iconW := lipgloss.Width(icon)
+	verW := lipgloss.Width(verStr)
+	taskBudget := maxInt(4, innerW-prefixW-iconW-1-verW-1)
+	taskLabel := render.TruncateWidth(r.TaskID, taskBudget)
 
+	hasUsage := r.TokenUsage.HasUsage()
 	cacheStr := "-"
-	if r.TokenUsage != nil {
+	if hasUsage {
 		cacheStr = render.FormatPercentCompact(r.TokenUsage.CacheHitRate)
 	}
 
@@ -334,18 +452,19 @@ func formatRunListItem(r api.RunSummary, innerW int, selected bool, theme render
 
 	if selected {
 		raw1 := fmt.Sprintf("%s%s %s", prefix, icon, taskLabel)
-		gap := maxInt(1, innerW-lipgloss.Width(raw1)-lipgloss.Width(verStr))
-		line1 := raw1 + strings.Repeat(" ", gap) + verStr
+		gap := maxInt(1, innerW-lipgloss.Width(raw1)-verW)
+		line1 := render.TruncateWidth(raw1+strings.Repeat(" ", gap)+verStr, innerW)
 		raw2 := fmt.Sprintf("    %s  %s", decisionStr, cacheStr)
-		line2 := render.Truncate(raw2, innerW)
-		return theme.SelectedItem.Width(innerW).Render(line1), theme.SelectedItem.Width(innerW).Render(line2)
+		line2 := render.TruncateWidth(raw2, innerW)
+		return theme.SelectedItem.Width(innerW).MaxWidth(innerW).Render(line1),
+			theme.SelectedItem.Width(innerW).MaxWidth(innerW).Render(line2)
 	}
 
 	styledIcon := theme.StatusStyle(r.Status).Render(icon)
 	left1 := fmt.Sprintf("%s%s %s", prefix, styledIcon, theme.NormalItem.Render(taskLabel))
 	right1 := theme.Muted.Render(verStr)
 	gap1 := maxInt(1, innerW-lipgloss.Width(left1)-lipgloss.Width(right1))
-	line1 := left1 + strings.Repeat(" ", gap1) + right1
+	line1 := lipgloss.NewStyle().MaxWidth(innerW).Render(left1 + strings.Repeat(" ", gap1) + right1)
 
 	var decisionPart string
 	if r.Decision != nil && strings.TrimSpace(*r.Decision) != "" {
@@ -357,7 +476,7 @@ func formatRunListItem(r api.RunSummary, innerW int, selected bool, theme render
 	}
 
 	var cachePart string
-	if r.TokenUsage != nil {
+	if hasUsage {
 		cachePart = theme.CacheRateStyle(r.TokenUsage.CacheHitRate).Render(cacheStr)
 	} else {
 		cachePart = theme.Muted.Render("-")
@@ -381,53 +500,67 @@ func formatCompactDecisionText(d string) string {
 	}
 }
 
-// RenderDetail renders the right/bottom Runs detail pane (6-step bar + cache/models + subtabs + viewport).
-func (t *RunsTab) RenderDetail() string {
-	run, ok := t.SelectedRun()
-	if !ok {
+// RenderDetail renders the right/bottom Runs detail pane purely without mutating state.
+func (t RunsTab) RenderDetail() string {
+	if _, ok := t.SelectedRun(); !ok {
 		if !t.loaded {
 			return t.theme.Muted.Render("Loading run details...")
 		}
 		return t.theme.Muted.Render("Select a run to inspect live progress and steps.")
 	}
 
-	var detailPtr *api.RunDetailResponse
-	if d, exists := t.details[run.RunID]; exists {
-		detailPtr = &d
-	}
-	topHeader := t.buildTopHeader(run, detailPtr)
-	topLines := lipgloss.Height(topHeader)
-	vpHeight := maxInt(1, t.detailInnerHeight-topLines-1)
-	if t.viewport.Height() != vpHeight || t.viewport.Width() != t.detailInnerWidth {
-		t.viewport.SetWidth(t.detailInnerWidth)
-		t.viewport.SetHeight(vpHeight)
-	}
 	divider := t.theme.Muted.Render(strings.Repeat("─", maxInt(1, t.detailInnerWidth)))
-	return topHeader + "\n" + divider + "\n" + t.viewport.View()
+	return t.topHeader + "\n" + divider + "\n" + t.viewport.View()
 }
 
-func (t *RunsTab) buildTopHeader(run api.RunSummary, detail *api.RunDetailResponse) string {
+func (t RunsTab) buildTopHeader(run api.RunSummary, detail *api.RunDetailResponse) string {
 	var steps []api.RunStepRecord
 	if detail != nil {
 		steps = detail.Steps
 	}
-	title := fmt.Sprintf(
+
+	statusBadge := render.RenderStatusBadge(run.Status, t.theme)
+	verBadge := t.theme.Muted.Render(formatVersionTransition(run.BaseHarnessVersion, run.FinalHarnessVersion))
+	decBadge := renderOptionalDecision(run.Decision, t.theme)
+	fixedW := lipgloss.Width(statusBadge) + lipgloss.Width(verBadge) + lipgloss.Width(decBadge) + 6
+	taskBudget := maxInt(8, t.detailInnerWidth-fixedW)
+	title := lipgloss.NewStyle().MaxWidth(t.detailInnerWidth).Render(fmt.Sprintf(
 		"%s  %s  %s  %s",
-		render.RenderStatusBadge(run.Status, t.theme),
-		t.theme.Title.Render(render.Truncate(run.TaskID, maxInt(12, t.detailInnerWidth-36))),
-		t.theme.Muted.Render(formatVersionTransition(run.BaseHarnessVersion, run.FinalHarnessVersion)),
-		renderOptionalDecision(run.Decision, t.theme),
-	)
+		statusBadge,
+		t.theme.Title.Render(render.TruncateWidth(run.TaskID, taskBudget)),
+		verBadge,
+		decBadge,
+	))
+
 	progress := RenderStepProgressBar(run, steps, t.spinnerView, t.theme)
 	wrappedProgress := lipgloss.NewStyle().Width(t.detailInnerWidth).Render(progress)
 	cacheRow := RenderCacheAndModelsSummary(run, t.detailInnerWidth, t.theme)
-	subTabRow := renderRunsSubTabBar(t.subTab, t.theme)
+	subTabRow := lipgloss.NewStyle().Width(t.detailInnerWidth).Render(renderRunsSubTabBar(t.subTab, t.theme))
 	return strings.Join([]string{title, wrappedProgress, cacheRow, subTabRow}, "\n")
+}
+
+func (t *RunsTab) syncTopHeaderOnly() {
+	run, ok := t.SelectedRun()
+	if !ok {
+		return
+	}
+	var detailPtr *api.RunDetailResponse
+	if d, exists := t.details[run.RunID]; exists {
+		detailPtr = &d
+	}
+	rawHeader := t.buildTopHeader(run, detailPtr)
+	clampedHeader, vpHeight := fitDetailHeaderAndViewport(rawHeader, t.detailInnerHeight)
+	t.topHeader = clampedHeader
+	if t.viewport.Width() != t.detailInnerWidth || t.viewport.Height() != vpHeight {
+		t.viewport.SetWidth(maxInt(1, t.detailInnerWidth))
+		t.viewport.SetHeight(vpHeight)
+	}
 }
 
 func (t *RunsTab) syncViewportContent(resetTop bool) {
 	run, ok := t.SelectedRun()
 	if !ok {
+		t.topHeader = ""
 		t.viewport.SetWidth(maxInt(1, t.detailInnerWidth))
 		t.viewport.SetHeight(maxInt(1, t.detailInnerHeight))
 		t.viewport.SetContent("")
@@ -438,9 +571,9 @@ func (t *RunsTab) syncViewportContent(resetTop bool) {
 	if d, exists := t.details[run.RunID]; exists {
 		detailPtr = &d
 	}
-	topHeader := t.buildTopHeader(run, detailPtr)
-	t.topHeaderCache = topHeader
-	vpHeight := maxInt(1, t.detailInnerHeight-lipgloss.Height(topHeader)-1)
+	rawHeader := t.buildTopHeader(run, detailPtr)
+	clampedHeader, vpHeight := fitDetailHeaderAndViewport(rawHeader, t.detailInnerHeight)
+	t.topHeader = clampedHeader
 	t.viewport.SetWidth(maxInt(1, t.detailInnerWidth))
 	t.viewport.SetHeight(vpHeight)
 
@@ -469,7 +602,7 @@ func renderRunsSubTabBar(active RunsSubTab, theme render.Theme) string {
 
 // RenderStepProgressBar renders the 6-step recursive self-improvement progress bar:
 // [✓ base] → [✓ propose] → [✓ probe] → [✓ compose:SYNTHESIZE] → [⠋ final] → [· reflect]
-// When composeDecision == KEEP_BASE, final and reflect render as [– skip].
+// When composeDecision == KEEP_BASE or decision == keep_base, final and reflect render as [– skip].
 // On failed runs, the failing step renders in red as [✗ <step>].
 func RenderStepProgressBar(
 	run api.RunSummary,
@@ -495,7 +628,9 @@ func RenderStepProgressBar(
 		case stepStateDone:
 			parts[i] = theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label))
 		case stepStateActive:
-			parts[i] = theme.StepActive.Render(fmt.Sprintf("[%s %s]", spin, label))
+			parts[i] = theme.StepActive.Render("[") +
+				theme.StepActive.Render(spin) +
+				theme.StepActive.Render(" "+label+"]")
 		case stepStateSkipped:
 			parts[i] = theme.StepSkipped.Render("[– skip]")
 		case stepStateFailed:
@@ -525,9 +660,11 @@ func computePhaseStates(run api.RunSummary, steps []api.RunStepRecord) [6]stepPh
 	case api.RunStatusRunning:
 		curIdx := phaseIndexFromPointer(run.CurrentStep)
 		if curIdx < 0 {
-			curIdx = inferPhaseIndexFromSteps(steps)
-			if curIdx < 0 {
+			recIdx := inferPhaseIndexFromSteps(steps)
+			if recIdx < 0 {
 				curIdx = 0
+			} else {
+				curIdx = minInt(recIdx+1, len(states)-1)
 			}
 		}
 		for i := range states {
@@ -547,10 +684,12 @@ func computePhaseStates(run api.RunSummary, steps []api.RunStepRecord) [6]stepPh
 	case api.RunStatusFailed:
 		failIdx := phaseIndexFromPointer(run.CurrentStep)
 		if failIdx < 0 {
-			failIdx = inferPhaseIndexFromSteps(steps)
-			if failIdx < 0 {
-				failIdx = 0
+			recIdx := inferPhaseIndexFromSteps(steps)
+			if recIdx < 0 {
+				// Pre-step dispatch/init failure before a phase was recorded: all 6 pending.
+				return states
 			}
+			failIdx = minInt(recIdx+1, len(states)-1)
 		}
 		for i := range states {
 			switch {
@@ -576,10 +715,7 @@ func isKeepBaseRun(run api.RunSummary) bool {
 	if run.ComposeDecision != nil && strings.TrimSpace(*run.ComposeDecision) == api.ComposeDecisionKeepBase {
 		return true
 	}
-	return run.Status == api.RunStatusCompleted &&
-		run.Decision != nil &&
-		strings.TrimSpace(*run.Decision) == api.RunDecisionKeepBase &&
-		run.ComposeDecision == nil
+	return run.Decision != nil && strings.TrimSpace(*run.Decision) == api.RunDecisionKeepBase
 }
 
 func phaseIndexFromPointer(step *string) int {
@@ -615,47 +751,83 @@ func inferPhaseIndexFromSteps(steps []api.RunStepRecord) int {
 	return best
 }
 
-// RenderCacheAndModelsSummary renders the effective models and prompt cache efficiency summary block.
+// RenderCacheAndModelsSummary renders the effective models and prompt cache efficiency summary block,
+// guaranteeing that every output line fits strictly within width display columns.
 func RenderCacheAndModelsSummary(run api.RunSummary, width int, theme render.Theme) string {
-	_ = width
+	width = maxInt(1, width)
 	var lines []string
 
+	solver := nonEmptyOrDash(run.EffectiveConfig.SolverModel)
+	improver := nonEmptyOrDash(run.EffectiveConfig.ImproverModel)
+	turnsPart := fmt.Sprintf("T:%d", run.EffectiveConfig.MaxToolTurns)
 	modelLine := fmt.Sprintf(
-		"%s S:%s  I:%s  T:%d",
+		"%s S:%s  I:%s  %s",
 		theme.Label.Render("Models:"),
-		theme.Value.Render(nonEmptyOrDash(run.EffectiveConfig.SolverModel)),
-		theme.Value.Render(nonEmptyOrDash(run.EffectiveConfig.ImproverModel)),
-		run.EffectiveConfig.MaxToolTurns,
+		theme.Value.Render(solver),
+		theme.Value.Render(improver),
+		turnsPart,
 	)
-	lines = append(lines, modelLine)
+	if lipgloss.Width(modelLine) > width {
+		// Compact model names preserving T:<turns>.
+		fixedOverhead := len("Models: S:  I:  ") + len(turnsPart)
+		availModels := width - fixedOverhead
+		if availModels >= 4 {
+			maxModel := availModels / 2
+			modelLine = fmt.Sprintf(
+				"%s S:%s  I:%s  %s",
+				theme.Label.Render("Models:"),
+				theme.Value.Render(render.TruncateWidth(solver, maxModel)),
+				theme.Value.Render(render.TruncateWidth(improver, maxModel)),
+				turnsPart,
+			)
+		} else {
+			modelLine = lipgloss.NewStyle().Width(width).Render(modelLine)
+		}
+	}
+	lines = append(lines, lipgloss.NewStyle().MaxWidth(width).Render(modelLine))
 
-	if run.TokenUsage == nil {
-		lines = append(lines, theme.Label.Render("Cache Hit:")+" "+theme.Muted.Render("- (no token usage yet)"))
+	if !run.TokenUsage.HasUsage() {
+		noUsage := theme.Label.Render("Cache Hit:") + " " + theme.Muted.Render("- (no token usage yet)")
+		lines = append(lines, lipgloss.NewStyle().MaxWidth(width).Render(noUsage))
 		return strings.Join(lines, "\n")
 	}
 
 	u := run.TokenUsage
 	gauge := render.RenderCacheGauge(u.CacheHitRate, render.DefaultCacheBarWidth, theme)
-	totalLine := fmt.Sprintf(
-		"%s %s  Prompt:%s  Cached:%s  Output:%s  Thought:%s",
-		theme.Label.Render("Cache Hit:"),
-		gauge,
+	cachePrefix := fmt.Sprintf("%s %s", theme.Label.Render("Cache Hit:"), gauge)
+	tokenStats := fmt.Sprintf(
+		"Prompt:%s  Cached:%s  Output:%s  Thought:%s",
 		render.FormatInt(u.PromptTokens),
 		render.FormatInt(u.CachedContentTokens),
 		render.FormatInt(u.OutputTokens),
 		render.FormatInt(u.ThoughtTokens),
 	)
-	lines = append(lines, totalLine)
+	totalLine := cachePrefix + "  " + tokenStats
+	if lipgloss.Width(totalLine) <= width {
+		lines = append(lines, totalLine)
+	} else {
+		lines = append(lines, lipgloss.NewStyle().MaxWidth(width).Render(cachePrefix))
+		lines = append(lines, lipgloss.NewStyle().Width(width).Render(tokenStats))
+	}
 
-	if u.Solver != nil || u.Improver != nil {
+	hasSolver := u.Solver.HasUsage()
+	hasImprover := u.Improver.HasUsage()
+	if hasSolver || hasImprover {
 		var parts []string
-		if u.Solver != nil {
+		if hasSolver {
 			parts = append(parts, formatRoleBreakdown("Solver", *u.Solver, theme))
 		}
-		if u.Improver != nil {
+		if hasImprover {
 			parts = append(parts, formatRoleBreakdown("Improver", *u.Improver, theme))
 		}
-		lines = append(lines, strings.Join(parts, "  |  "))
+		joined := strings.Join(parts, "  |  ")
+		if lipgloss.Width(joined) <= width {
+			lines = append(lines, joined)
+		} else {
+			for _, part := range parts {
+				lines = append(lines, lipgloss.NewStyle().Width(width).Render(part))
+			}
+		}
 	}
 
 	return strings.Join(lines, "\n")

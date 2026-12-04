@@ -662,3 +662,357 @@ func TestFormatKeepBaseAndEmptyStates(t *testing.T) {
 		t.Fatalf("expected empty library message: %q", buf.String())
 	}
 }
+
+func TestFormatGuardRejectedLibraryLesson(t *testing.T) {
+	t.Parallel()
+	theme := render.DefaultTheme()
+
+	rawRejectedReflection := &api.ReflectOutput{
+		AdoptCandidate: false,
+		AdoptReasoning: "Candidate regressed tool errors",
+		LibraryAction:  api.LibraryActionCommit,
+		LibraryEntry: &api.LibraryEntryInput{
+			Cue:        "REJECTED_CUE_SECRET",
+			Lesson:     "REJECTED_LESSON_SECRET",
+			Evidence:   "Should never be printed as committed",
+			Confidence: api.LibraryConfidenceHigh,
+		},
+	}
+
+	t.Run("with reflect step uses EffectiveLibraryAction and hides rejected lesson", func(t *testing.T) {
+		t.Parallel()
+		reflectStepBytes, err := json.Marshal(api.ReflectStepPayload{
+			Reflection:             rawRejectedReflection,
+			Decision:               api.RunDecisionRollback,
+			Adopted:                false,
+			EffectiveLibraryAction: api.LibraryActionNoEntry,
+			EffectiveLibraryEntry:  nil,
+			GuardReasons:           []string{"rolled back candidate cannot commit unverified lesson"},
+			Attempts:               1,
+		})
+		if err != nil {
+			t.Fatalf("marshal reflect step: %v", err)
+		}
+
+		detail := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:         testRunID,
+				TaskID:        "guard-steps",
+				Status:        api.RunStatusCompleted,
+				Decision:      strPtr(api.RunDecisionRollback),
+				LibraryAction: strPtr(api.LibraryActionNoEntry),
+				Timestamps:    api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+			Reflection: rawRejectedReflection,
+			Steps: []api.RunStepRecord{
+				{StepName: api.StepReflect, Payload: reflectStepBytes, CreatedAt: "2026-12-04T10:01:00Z"},
+			},
+		}
+
+		var buf bytes.Buffer
+		if err := FormatRunDetail(&buf, detail, true, theme); err != nil {
+			t.Fatalf("FormatRunDetail: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "NO_ENTRY (guarded)") {
+			t.Fatalf("expected NO_ENTRY (guarded) in output:\n%s", out)
+		}
+		if !strings.Contains(out, "rolled back candidate cannot commit unverified lesson") {
+			t.Fatalf("expected guard reason in output:\n%s", out)
+		}
+		if strings.Contains(out, "REJECTED_CUE_SECRET") || strings.Contains(out, "REJECTED_LESSON_SECRET") {
+			t.Fatalf("guard-rejected lesson must NOT be printed:\n%s", out)
+		}
+	})
+
+	t.Run("without reflect step uses detail.LibraryAction and hides rejected lesson", func(t *testing.T) {
+		t.Parallel()
+		for _, libAction := range []*string{strPtr(api.LibraryActionNoEntry), nil} {
+			detail := api.RunDetailResponse{
+				Domain: "demo",
+				RunSummary: api.RunSummary{
+					RunID:         testRunID,
+					TaskID:        "guard-nosteps",
+					Status:        api.RunStatusCompleted,
+					Decision:      strPtr(api.RunDecisionRollback),
+					LibraryAction: libAction,
+					Timestamps:    api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+				},
+				Reflection: rawRejectedReflection,
+			}
+
+			var buf bytes.Buffer
+			if err := FormatRunDetail(&buf, detail, false, theme); err != nil {
+				t.Fatalf("FormatRunDetail: %v", err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "NO_ENTRY (guarded)") {
+				t.Fatalf("expected NO_ENTRY (guarded) for libraryAction=%v:\n%s", libAction, out)
+			}
+			if strings.Contains(out, "REJECTED_CUE_SECRET") || strings.Contains(out, "REJECTED_LESSON_SECRET") {
+				t.Fatalf("guard-rejected lesson must NOT be printed for libraryAction=%v:\n%s", libAction, out)
+			}
+		}
+	})
+}
+
+func TestFormatSixStepStatesAndZeroDiffKeepBase(t *testing.T) {
+	t.Parallel()
+	theme := render.DefaultTheme()
+
+	t.Run("zero-diff SYNTHESIZE with decision=keep_base skips final and reflect", func(t *testing.T) {
+		t.Parallel()
+		detail := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:           testRunID,
+				TaskID:          "zero-diff",
+				Status:          api.RunStatusCompleted,
+				CurrentStep:     strPtr(api.PhaseCompose),
+				ComposeDecision: strPtr(api.ComposeDecisionSynthesize),
+				Decision:        strPtr(api.RunDecisionKeepBase),
+				Timestamps:      api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+		}
+		var buf bytes.Buffer
+		if err := FormatRunDetail(&buf, detail, false, theme); err != nil {
+			t.Fatalf("FormatRunDetail: %v", err)
+		}
+		out := buf.String()
+		for _, want := range []string{"[✓ compose:SYNTHESIZE]", "[– final-rollout]", "[– reflect]"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("currentStep nil phase alignment for queued, running, and failed", func(t *testing.T) {
+		t.Parallel()
+
+		// queued -> all 6 pending
+		var buf bytes.Buffer
+		queued := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:      testRunID,
+				TaskID:     "q-1",
+				Status:     api.RunStatusQueued,
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+		}
+		if err := FormatRunDetail(&buf, queued, false, theme); err != nil {
+			t.Fatalf("queued: %v", err)
+		}
+		for _, p := range workflowPhases {
+			if !strings.Contains(buf.String(), "[· "+p+"]") {
+				t.Fatalf("queued missing pending %s:\n%s", p, buf.String())
+			}
+		}
+
+		// running with currentStep == nil and no steps -> step 0 (base-rollout) active
+		buf.Reset()
+		runningNil := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:      testRunID,
+				TaskID:     "r-nil",
+				Status:     api.RunStatusRunning,
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+		}
+		if err := FormatRunDetail(&buf, runningNil, false, theme); err != nil {
+			t.Fatalf("running nil: %v", err)
+		}
+		if !strings.Contains(buf.String(), "[● base-rollout]") || !strings.Contains(buf.String(), "[· propose]") {
+			t.Fatalf("running currentStep==nil expected active base-rollout:\n%s", buf.String())
+		}
+
+		// failed with currentStep == nil and no steps -> all 6 pending (pre-step failure)
+		buf.Reset()
+		failedNilNoSteps := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:      testRunID,
+				TaskID:     "f-nil-0",
+				Status:     api.RunStatusFailed,
+				Error:      strPtr("dispatch failed"),
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+		}
+		if err := FormatRunDetail(&buf, failedNilNoSteps, false, theme); err != nil {
+			t.Fatalf("failed nil no steps: %v", err)
+		}
+		for _, p := range workflowPhases {
+			if !strings.Contains(buf.String(), "[· "+p+"]") {
+				t.Fatalf("failed pre-step missing pending %s:\n%s", p, buf.String())
+			}
+		}
+
+		// failed with currentStep == nil and base-rollout recorded -> base done, propose failed
+		buf.Reset()
+		failedNilWithSteps := api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:      testRunID,
+				TaskID:     "f-nil-1",
+				Status:     api.RunStatusFailed,
+				Error:      strPtr("propose crashed"),
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+			Steps: []api.RunStepRecord{
+				{StepName: api.StepBaseRollout, Payload: json.RawMessage(`{}`), CreatedAt: "2026-12-04T10:00:05Z"},
+			},
+		}
+		if err := FormatRunDetail(&buf, failedNilWithSteps, false, theme); err != nil {
+			t.Fatalf("failed nil with steps: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "[✓ base-rollout]") || !strings.Contains(out, "[✗ propose]") || !strings.Contains(out, "[· probe]") {
+			t.Fatalf("failed with recorded base-rollout expected done base + failed propose:\n%s", out)
+		}
+	})
+}
+
+func TestFormatAllZeroTokenUsageUTF16AndDisplayWidth(t *testing.T) {
+	t.Parallel()
+	theme := render.DefaultTheme()
+
+	t.Run("non-nil all-zero RunTokenUsage displays unmeasured instead of 0%", func(t *testing.T) {
+		t.Parallel()
+		allZeroUsage := &api.RunTokenUsage{
+			Solver:   &api.TokenUsageSummary{},
+			Improver: &api.TokenUsageSummary{},
+		}
+		queuedRun := api.RunSummary{
+			RunID:      testRunID,
+			TaskID:     "queued-zero",
+			Status:     api.RunStatusQueued,
+			TokenUsage: allZeroUsage,
+			EffectiveConfig: api.RunConfig{
+				SolverModel:   "gemini-2.5-flash",
+				ImproverModel: "gemini-2.5-pro",
+				MaxToolTurns:  15,
+			},
+			Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+		}
+
+		var listBuf bytes.Buffer
+		if err := FormatRunList(&listBuf, api.RunListResponse{
+			Domain: "demo",
+			Count:  1,
+			Runs:   []api.RunSummary{queuedRun},
+		}, theme); err != nil {
+			t.Fatalf("FormatRunList: %v", err)
+		}
+		if strings.Contains(listBuf.String(), "0%") {
+			t.Fatalf("all-zero RunTokenUsage should show '-' instead of 0%%:\n%s", listBuf.String())
+		}
+
+		var detailBuf bytes.Buffer
+		if err := FormatRunDetail(&detailBuf, api.RunDetailResponse{
+			Domain:     "demo",
+			RunSummary: queuedRun,
+		}, false, theme); err != nil {
+			t.Fatalf("FormatRunDetail: %v", err)
+		}
+		if strings.Contains(detailBuf.String(), "Token Usage & Prompt Cache") || strings.Contains(detailBuf.String(), "0.0%") {
+			t.Fatalf("all-zero RunTokenUsage should not render 0.0%% usage block:\n%s", detailBuf.String())
+		}
+
+		// Partial usage: Solver populated, Improver all-zero -> Solver shown, Improver omitted.
+		partialRun := queuedRun
+		partialRun.Status = api.RunStatusRunning
+		partialRun.TokenUsage = &api.RunTokenUsage{
+			TokenUsageSummary: api.TokenUsageSummary{PromptTokens: 500, TotalTokens: 600, LLMCalls: 1},
+			Solver:            &api.TokenUsageSummary{PromptTokens: 500, TotalTokens: 600, LLMCalls: 1},
+			Improver:          &api.TokenUsageSummary{},
+		}
+		detailBuf.Reset()
+		if err := FormatRunDetail(&detailBuf, api.RunDetailResponse{
+			Domain:     "demo",
+			RunSummary: partialRun,
+		}, false, theme); err != nil {
+			t.Fatalf("FormatRunDetail partial: %v", err)
+		}
+		if !strings.Contains(detailBuf.String(), "Solver:") || strings.Contains(detailBuf.String(), "Improver:") {
+			t.Fatalf("expected Solver shown and zero Improver omitted:\n%s", detailBuf.String())
+		}
+	})
+
+	t.Run("UTF-16 char budgets in Harness/Deliverable and CJK display-width truncation in RunList", func(t *testing.T) {
+		t.Parallel()
+		// "ab😀" has 3 runes but 4 UTF-16 code units.
+		// Skill desc "desc😀" (6 UTF-16) + body "body😀" (6 UTF-16) = 12 UTF-16 code units.
+		hResp := api.HarnessResponse{
+			Domain:        "demo",
+			TotalVersions: 1,
+			Current: api.CurrentHarnessInfo{
+				Version:   1,
+				CreatedAt: "2026-12-04T10:00:00Z",
+				EditsMd:   "No changes.",
+				Harness: api.HarnessTree{
+					System: "ab😀",
+					Skills: map[string]api.HarnessSkill{
+						"emoji-skill": {Description: "desc😀", Body: "body😀"},
+					},
+				},
+			},
+		}
+		var hBuf bytes.Buffer
+		if err := FormatHarness(&hBuf, hResp, 0, false, false, theme); err != nil {
+			t.Fatalf("FormatHarness: %v", err)
+		}
+		hOut := hBuf.String()
+		for _, want := range []string{"(4 / 8,000 chars)", "(1 skills, 12 / 24,000 chars)", "- emoji-skill (12 chars): desc😀"} {
+			if !strings.Contains(hOut, want) {
+				t.Fatalf("FormatHarness missing UTF-16 count %q in:\n%s", want, hOut)
+			}
+		}
+
+		// Deliverable fallback length without ArtifactMetadata uses UTF-16 length.
+		var dBuf bytes.Buffer
+		if err := FormatRunDetail(&dBuf, api.RunDetailResponse{
+			Domain: "demo",
+			RunSummary: api.RunSummary{
+				RunID:      testRunID,
+				TaskID:     "utf16-art",
+				Status:     api.RunStatusCompleted,
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			},
+			Deliverable: &api.RolloutResult{
+				Status:    api.RolloutStatusSubmitted,
+				Submitted: true,
+				Artifacts: map[string]string{"emoji.txt": "ok😀"},
+			},
+		}, false, theme); err != nil {
+			t.Fatalf("FormatRunDetail deliverable UTF-16: %v", err)
+		}
+		if !strings.Contains(dBuf.String(), "emoji.txt (4 chars)") {
+			t.Fatalf("expected UTF-16 artifact count 4 in:\n%s", dBuf.String())
+		}
+
+		// CJK full-width task ID in RunList is truncated to <= 24 display columns.
+		cjkTaskID := "日本語の非常に長いタスク識別子テスト確認用文字列"
+		var rBuf bytes.Buffer
+		if err := FormatRunList(&rBuf, api.RunListResponse{
+			Domain: "demo",
+			Count:  1,
+			Runs: []api.RunSummary{{
+				RunID:      testRunID,
+				TaskID:     cjkTaskID,
+				Status:     api.RunStatusCompleted,
+				Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+			}},
+		}, theme); err != nil {
+			t.Fatalf("FormatRunList CJK: %v", err)
+		}
+		expectedTrunc := render.TruncateWidth(cjkTaskID, 24)
+		if render.DisplayWidth(expectedTrunc) > 24 {
+			t.Fatalf("TruncateWidth exceeded 24 cols: %d", render.DisplayWidth(expectedTrunc))
+		}
+		if !strings.Contains(rBuf.String(), expectedTrunc) {
+			t.Fatalf("expected display-width truncated CJK task %q in:\n%s", expectedTrunc, rBuf.String())
+		}
+	})
+}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testRunID = "run_11111111-2222-3333-4444-555555555555"
@@ -444,6 +445,52 @@ func TestClientStructuredAndNonJSONAPIErrors(t *testing.T) {
 			}
 			if !strings.Contains(apiErr.Message, tc.wantSubstr) {
 				t.Errorf("Message = %q, want substring %q", apiErr.Message, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestClientParseAPIErrorUTF8SafeTruncation(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "japanese_multibyte_over_512_bytes",
+			body: []byte(strings.Repeat("日本語エラー応答", 80)),
+		},
+		{
+			name: "emoji_4byte_shifted_mid_rune",
+			body: []byte("x" + strings.Repeat("🔥", 200)),
+		},
+		{
+			name: "invalid_utf8_bytes_over_512",
+			body: append([]byte(strings.Repeat("あ", 180)), 0xff, 0xfe, 0x80),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write(tc.body)
+			}))
+			defer srv.Close()
+
+			c, _ := NewClient(srv.URL)
+			_, err := c.GetConfig(context.Background(), "demo-1")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected *APIError, got %T: %v", err, err)
+			}
+			if !utf8.ValidString(apiErr.Message) {
+				t.Errorf("apiErr.Message is not valid UTF-8: %q", apiErr.Message)
+			}
+			if !strings.HasSuffix(apiErr.Message, "...") {
+				t.Errorf("expected truncated suffix '...', got %q", apiErr.Message)
+			}
+			if len(apiErr.Message) > maxErrorPreviewBytes+3 {
+				t.Errorf("truncated length = %d, want <= %d", len(apiErr.Message), maxErrorPreviewBytes+3)
 			}
 		})
 	}

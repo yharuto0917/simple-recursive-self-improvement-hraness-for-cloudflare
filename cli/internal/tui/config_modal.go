@@ -34,6 +34,8 @@ type ConfigModal struct {
 	open          bool
 	inputs        [configFieldCount]textinput.Model
 	focused       int
+	width         int
+	height        int
 	defaults      api.RunConfig
 	overrides     api.RunConfigOverrides
 	validationErr string
@@ -43,24 +45,73 @@ type ConfigModal struct {
 
 // NewConfigModal creates a closed ConfigModal with 3 textinput fields.
 func NewConfigModal(theme render.Theme) ConfigModal {
-	var m ConfigModal
-	m.theme = theme
+	m := ConfigModal{
+		width:  DefaultWidth,
+		height: DefaultHeight,
+		theme:  theme,
+	}
 	styles := textinput.DefaultStyles(theme.IsDark)
 	for i := range m.inputs {
 		ti := textinput.New()
 		ti.Prompt = ""
 		ti.CharLimit = 128
-		ti.SetWidth(40)
 		ti.SetStyles(styles)
 		m.inputs[i] = ti
 	}
 	m.inputs[configFieldMaxTurns].CharLimit = 8
+	m.applyInputWidths()
 	return m
 }
 
 // IsOpen reports whether the modal is currently visible.
-func (m *ConfigModal) IsOpen() bool {
+func (m ConfigModal) IsOpen() bool {
 	return m.open
+}
+
+// InputWidth returns the configured textinput width (for testing/inspection).
+func (m ConfigModal) InputWidth() int {
+	return m.inputs[0].Width()
+}
+
+// SetSize persists viewport bounds and updates textinput widths during Update() so View() stays read-only.
+func (m *ConfigModal) SetSize(width, height int) {
+	if width <= 0 {
+		width = DefaultWidth
+	}
+	if height <= 0 {
+		height = DefaultHeight
+	}
+	m.width = width
+	m.height = height
+	m.applyInputWidths()
+}
+
+func (m ConfigModal) computeBoxLayout(width, height int) (boxStyle lipgloss.Style, boxWidth int, innerWidth int, compact bool) {
+	if width <= 0 {
+		width = DefaultWidth
+	}
+	if height <= 0 {
+		height = DefaultHeight
+	}
+	compact = height < 20 || width < 52
+	boxStyle = m.theme.ModalBox
+	if compact {
+		boxStyle = boxStyle.Padding(0, 1)
+	}
+	boxWidth = minInt(66, maxInt(20, width-2))
+	if boxWidth > width {
+		boxWidth = width
+	}
+	innerWidth = maxInt(8, boxWidth-boxStyle.GetHorizontalFrameSize())
+	return boxStyle, boxWidth, innerWidth, compact
+}
+
+func (m *ConfigModal) applyInputWidths() {
+	_, _, innerW, _ := m.computeBoxLayout(m.width, m.height)
+	inputWidth := maxInt(8, innerW-2)
+	for i := range m.inputs {
+		m.inputs[i].SetWidth(inputWidth)
+	}
 }
 
 // SetTheme updates visual styles for the modal and its inputs.
@@ -80,6 +131,7 @@ func (m *ConfigModal) Open(cfg api.DomainConfigResponse, hasConfig bool) tea.Cmd
 	m.submitting = false
 	m.defaults = cfg.Defaults
 	m.overrides = cfg.Overrides
+	m.applyInputWidths()
 
 	if hasConfig && cfg.Defaults.SolverModel != "" {
 		m.inputs[configFieldSolver].Placeholder = fmt.Sprintf("default: %s", cfg.Defaults.SolverModel)
@@ -137,14 +189,19 @@ func (m *ConfigModal) Close() {
 	}
 }
 
-// SetError displays a server-side save failure inside the modal and re-enables editing.
-func (m *ConfigModal) SetError(msg string) {
+// SetError displays a server-side save failure inside the modal, re-enables editing,
+// and returns the focused input's focus/blink cmd so cursor blinking resumes.
+func (m *ConfigModal) SetError(msg string) tea.Cmd {
 	m.submitting = false
 	m.validationErr = msg
+	if !m.open {
+		return nil
+	}
+	return m.inputs[m.focused].Focus()
 }
 
 // ValidationError returns the current validation or save error text shown in the modal.
-func (m *ConfigModal) ValidationError() string {
+func (m ConfigModal) ValidationError() string {
 	return m.validationErr
 }
 
@@ -219,7 +276,7 @@ func (m *ConfigModal) moveFocus(delta int) tea.Cmd {
 	return m.inputs[m.focused].Focus()
 }
 
-func (m *ConfigModal) buildAndValidatePatch() (api.ConfigPatchRequest, error) {
+func (m ConfigModal) buildAndValidatePatch() (api.ConfigPatchRequest, error) {
 	var req api.ConfigPatchRequest
 
 	solverRaw := strings.TrimSpace(m.inputs[configFieldSolver].Value())
@@ -266,8 +323,8 @@ func (m *ConfigModal) buildAndValidatePatch() (api.ConfigPatchRequest, error) {
 	return req, nil
 }
 
-// View renders the centered config modal box for the given terminal dimensions.
-func (m *ConfigModal) View(width, height int) string {
+// View renders the centered config modal box purely without mutating state.
+func (m ConfigModal) View(width, height int) string {
 	if width <= 0 {
 		width = DefaultWidth
 	}
@@ -275,11 +332,8 @@ func (m *ConfigModal) View(width, height int) string {
 		height = DefaultHeight
 	}
 
-	boxWidth := minInt(66, maxInt(44, width-8))
-	inputWidth := maxInt(20, boxWidth-10)
-	for i := range m.inputs {
-		m.inputs[i].SetWidth(inputWidth)
-	}
+	boxStyle, boxWidth, innerW, compact := m.computeBoxLayout(width, height)
+	maxInnerH := maxInt(1, height-boxStyle.GetVerticalFrameSize())
 
 	labels := [configFieldCount]string{
 		"Solver Model",
@@ -288,9 +342,11 @@ func (m *ConfigModal) View(width, height int) string {
 	}
 
 	var lines []string
-	lines = append(lines, m.theme.ModalTitle.Render("Domain Model & Turn Overrides"))
-	lines = append(lines, m.theme.Muted.Render("Leave a field blank and press Enter to reset it to the default (null)."))
-	lines = append(lines, "")
+	lines = append(lines, m.theme.ModalTitle.Render(render.TruncateWidth("Domain Model & Turn Overrides", innerW)))
+	if !compact {
+		lines = append(lines, m.theme.Muted.Width(innerW).Render("Leave a field blank and press Enter to reset it to the default (null)."))
+		lines = append(lines, "")
+	}
 
 	for i := range m.inputs {
 		marker := "  "
@@ -299,22 +355,44 @@ func (m *ConfigModal) View(width, height int) string {
 			marker = m.theme.Accent.Render("▸ ")
 			labelStyle = m.theme.Accent
 		}
-		lines = append(lines, marker+labelStyle.Render(labels[i]))
-		lines = append(lines, "  "+m.inputs[i].View())
-		lines = append(lines, "")
+		lines = append(lines, marker+labelStyle.Render(render.TruncateWidth(labels[i], maxInt(6, innerW-2))))
+		lines = append(lines, lipgloss.NewStyle().MaxWidth(innerW).Render("  "+m.inputs[i].View()))
+		if !compact {
+			lines = append(lines, "")
+		}
 	}
 
 	switch {
 	case m.validationErr != "":
-		lines = append(lines, m.theme.Error.Render("Error: "+m.validationErr))
-		lines = append(lines, "")
+		errText := "Error: " + m.validationErr
+		if compact {
+			lines = append(lines, m.theme.Error.Render(render.TruncateWidth(errText, innerW)))
+		} else {
+			lines = append(lines, m.theme.Error.Width(innerW).Render(errText))
+			lines = append(lines, "")
+		}
 	case m.submitting:
-		lines = append(lines, m.theme.Info.Render("Saving overrides..."))
-		lines = append(lines, "")
+		lines = append(lines, m.theme.Info.Render(render.TruncateWidth("Saving overrides...", innerW)))
+		if !compact {
+			lines = append(lines, "")
+		}
 	}
 
-	lines = append(lines, m.theme.Muted.Render("Tab/Shift+Tab: Move  Enter: Save  Ctrl+R: Reset All  Esc: Cancel"))
+	if compact {
+		lines = append(lines, m.theme.Muted.Render(render.TruncateWidth("Tab:Next Enter:Save ^R:Reset Esc:Close", innerW)))
+	} else {
+		lines = append(lines, m.theme.Muted.Width(innerW).Render("Tab/Shift+Tab: Move  Enter: Save  Ctrl+R: Reset All  Esc: Cancel"))
+	}
 
-	box := m.theme.ModalBox.Width(boxWidth).Render(strings.Join(lines, "\n"))
+	body := strings.Join(lines, "\n")
+	if compact {
+		split := strings.Split(body, "\n")
+		if len(split) > maxInnerH {
+			split = split[:maxInnerH]
+		}
+		body = strings.Join(split, "\n")
+	}
+
+	box := boxStyle.Width(boxWidth).MaxHeight(height).Render(body)
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 }

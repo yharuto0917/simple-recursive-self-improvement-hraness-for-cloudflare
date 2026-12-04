@@ -69,7 +69,7 @@ func FormatRunList(w io.Writer, resp api.RunListResponse, theme render.Theme) er
 	fmt.Fprintln(tw, "RUN ID\tTASK\tSTATUS\tSTEP\tDECISION\tVER\tMODELS\tCACHE%\tCREATED")
 	for _, run := range resp.Runs {
 		cachePct := "-"
-		if run.TokenUsage != nil {
+		if run.TokenUsage.HasUsage() {
 			cachePct = render.FormatPercentCompact(run.TokenUsage.CacheHitRate)
 		}
 		models := fmt.Sprintf("%s/%s", run.EffectiveConfig.SolverModel, run.EffectiveConfig.ImproverModel)
@@ -77,7 +77,7 @@ func FormatRunList(w io.Writer, resp api.RunListResponse, theme render.Theme) er
 			tw,
 			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			run.RunID,
-			render.Truncate(run.TaskID, 24),
+			render.TruncateWidth(run.TaskID, 24),
 			run.Status,
 			derefString(run.CurrentStep, "-"),
 			formatRunDecisionColumn(run.Decision, run.ComposeDecision),
@@ -94,10 +94,101 @@ func FormatRunList(w io.Writer, resp api.RunListResponse, theme render.Theme) er
 	return err
 }
 
+type effectiveLibraryDisplay struct {
+	hasAction    bool
+	action       string
+	entry        *api.LibraryEntryInput
+	guarded      bool
+	guardReasons []string
+}
+
+func (d effectiveLibraryDisplay) actionLabel() string {
+	if !d.hasAction {
+		return "-"
+	}
+	if d.guarded {
+		return d.action + " (guarded)"
+	}
+	return d.action
+}
+
+func resolveEffectiveLibraryFromStep(payload api.ReflectStepPayload) effectiveLibraryDisplay {
+	action := strings.TrimSpace(payload.EffectiveLibraryAction)
+	if action == "" {
+		action = api.LibraryActionNoEntry
+	}
+	var entry *api.LibraryEntryInput
+	if action == api.LibraryActionCommit && payload.EffectiveLibraryEntry != nil {
+		entry = payload.EffectiveLibraryEntry
+	}
+	rawAction := ""
+	if payload.Reflection != nil {
+		rawAction = strings.TrimSpace(payload.Reflection.LibraryAction)
+	}
+	guarded := rawAction == api.LibraryActionCommit && action != api.LibraryActionCommit
+	return effectiveLibraryDisplay{
+		hasAction:    true,
+		action:       action,
+		entry:        entry,
+		guarded:      guarded,
+		guardReasons: payload.GuardReasons,
+	}
+}
+
+func resolveEffectiveLibrary(detail api.RunDetailResponse, decodedReflect *api.ReflectStepPayload) effectiveLibraryDisplay {
+	if decodedReflect != nil {
+		out := resolveEffectiveLibraryFromStep(*decodedReflect)
+		if !out.guarded && detail.Reflection != nil &&
+			strings.TrimSpace(detail.Reflection.LibraryAction) == api.LibraryActionCommit &&
+			out.action != api.LibraryActionCommit {
+			out.guarded = true
+		}
+		return out
+	}
+
+	rawAction := ""
+	if detail.Reflection != nil {
+		rawAction = strings.TrimSpace(detail.Reflection.LibraryAction)
+	}
+
+	effectiveAction := ""
+	hasAction := false
+	if detail.LibraryAction != nil && strings.TrimSpace(*detail.LibraryAction) != "" {
+		effectiveAction = strings.TrimSpace(*detail.LibraryAction)
+		hasAction = true
+	} else if detail.Reflection != nil {
+		// Without an explicit committed LibraryAction on the run summary, never treat a raw
+		// reflection entry as committed.
+		effectiveAction = api.LibraryActionNoEntry
+		hasAction = true
+	}
+
+	var entry *api.LibraryEntryInput
+	if effectiveAction == api.LibraryActionCommit && detail.Reflection != nil && detail.Reflection.LibraryEntry != nil {
+		entry = detail.Reflection.LibraryEntry
+	}
+	guarded := rawAction == api.LibraryActionCommit && effectiveAction != api.LibraryActionCommit
+
+	return effectiveLibraryDisplay{
+		hasAction: hasAction,
+		action:    effectiveAction,
+		entry:     entry,
+		guarded:   guarded,
+	}
+}
+
 // FormatRunDetail renders a full run summary, 6-step overview, cache/token breakdown,
 // deliverable summary, reflection, and optional decoded step payloads.
 func FormatRunDetail(w io.Writer, detail api.RunDetailResponse, showSteps bool, theme render.Theme) error {
 	var buf bytes.Buffer
+
+	var decodedReflect *api.ReflectStepPayload
+	if reflectStep, ok := api.FindStep(detail.Steps, api.StepReflect); ok {
+		if parsed, err := api.DecodeReflect(reflectStep.Payload); err == nil {
+			decodedReflect = &parsed
+		}
+	}
+	libDisplay := resolveEffectiveLibrary(detail, decodedReflect)
 
 	fmt.Fprintf(&buf, "%s %s\n", theme.Title.Render("Run:"), detail.RunID)
 	fmt.Fprintf(&buf, "  %-18s %s\n", "Domain:", detail.Domain)
@@ -112,7 +203,7 @@ func FormatRunDetail(w io.Writer, detail api.RunDetailResponse, showSteps bool, 
 		render.RenderDecisionBadge(derefString(detail.Decision, ""), theme),
 		detail.Adopted,
 	)
-	fmt.Fprintf(&buf, "  %-18s %s\n", "Library Action:", derefString(detail.LibraryAction, "-"))
+	fmt.Fprintf(&buf, "  %-18s %s\n", "Library Action:", libDisplay.actionLabel())
 	fmt.Fprintf(
 		&buf,
 		"  %-18s solver=%s  improver=%s  maxToolTurns=%d\n",
@@ -135,7 +226,7 @@ func FormatRunDetail(w io.Writer, detail api.RunDetailResponse, showSteps bool, 
 
 	fmt.Fprintf(&buf, "\n%s\n  %s\n", theme.SectionTitle.Render("Workflow Steps"), formatSixStepOverview(detail, theme))
 
-	if detail.TokenUsage != nil {
+	if detail.TokenUsage.HasUsage() {
 		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Token Usage & Prompt Cache"))
 		writeTokenUsageSection(&buf, *detail.TokenUsage, theme)
 	}
@@ -147,7 +238,10 @@ func FormatRunDetail(w io.Writer, detail api.RunDetailResponse, showSteps bool, 
 
 	if detail.Reflection != nil {
 		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Reflection"))
-		writeReflectionSummary(&buf, *detail.Reflection, theme)
+		writeReflectionSummary(&buf, *detail.Reflection, libDisplay, theme)
+	} else if decodedReflect != nil && decodedReflect.Reflection != nil {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Reflection"))
+		writeReflectionSummary(&buf, *decodedReflect.Reflection, libDisplay, theme)
 	}
 
 	if showSteps {
@@ -212,7 +306,7 @@ func FormatHarness(
 		render.FormatTimestamp(cur.CreatedAt),
 	)
 
-	sysChars := len([]rune(cur.Harness.System))
+	sysChars := api.UTF16Len(cur.Harness.System)
 	fmt.Fprintf(
 		&buf,
 		"\n%s (%s / %s chars)\n",
@@ -232,7 +326,7 @@ func FormatHarness(
 	skillsTotalChars := 0
 	for name, sk := range cur.Harness.Skills {
 		skillNames = append(skillNames, name)
-		skillsTotalChars += len([]rune(sk.Description)) + len([]rune(sk.Body))
+		skillsTotalChars += api.UTF16Len(sk.Description) + api.UTF16Len(sk.Body)
 	}
 	sort.Strings(skillNames)
 	fmt.Fprintf(
@@ -248,8 +342,8 @@ func FormatHarness(
 	} else {
 		for _, name := range skillNames {
 			sk := cur.Harness.Skills[name]
-			bodyChars := len([]rune(sk.Body))
-			fmt.Fprintf(&buf, "  - %s (%s chars): %s\n", name, render.FormatInt(bodyChars), render.SingleLine(sk.Description))
+			skillChars := api.UTF16Len(sk.Description) + api.UTF16Len(sk.Body)
+			fmt.Fprintf(&buf, "  - %s (%s chars): %s\n", name, render.FormatInt(skillChars), render.SingleLine(sk.Description))
 			if includeHarness && strings.TrimSpace(sk.Body) != "" {
 				for _, line := range strings.Split(strings.TrimRight(sk.Body, "\n"), "\n") {
 					fmt.Fprintf(&buf, "      %s\n", line)
@@ -287,7 +381,7 @@ func FormatHarness(
 				if v.Harness != nil {
 					harnessSummary = fmt.Sprintf(
 						"sys:%d skills:%d hooks:%d",
-						len([]rune(v.Harness.System)),
+						api.UTF16Len(v.Harness.System),
 						len(v.Harness.Skills),
 						len(v.Harness.Hooks),
 					)
@@ -428,10 +522,26 @@ var workflowPhases = []string{
 	api.PhaseReflect,
 }
 
+func isKeepBaseRun(detail api.RunDetailResponse) bool {
+	return (detail.ComposeDecision != nil && *detail.ComposeDecision == api.ComposeDecisionKeepBase) ||
+		(detail.Decision != nil && *detail.Decision == api.RunDecisionKeepBase)
+}
+
 func formatSixStepOverview(detail api.RunDetailResponse, theme render.Theme) string {
 	curStep := derefString(detail.CurrentStep, "")
 	curIdx := phaseIndex(curStep)
-	keepBase := detail.ComposeDecision != nil && *detail.ComposeDecision == api.ComposeDecisionKeepBase
+	keepBase := isKeepBaseRun(detail)
+
+	recorded := make([]bool, len(workflowPhases))
+	maxRecordedIdx := -1
+	for _, step := range detail.Steps {
+		if idx := phaseIndex(step.StepName); idx >= 0 && idx < len(workflowPhases) {
+			recorded[idx] = true
+			if idx > maxRecordedIdx {
+				maxRecordedIdx = idx
+			}
+		}
+	}
 
 	parts := make([]string, 0, len(workflowPhases))
 	for i, phase := range workflowPhases {
@@ -445,18 +555,44 @@ func formatSixStepOverview(detail api.RunDetailResponse, theme render.Theme) str
 			parts = append(parts, theme.StepSkipped.Render(fmt.Sprintf("[– %s]", phase)))
 		case detail.Status == api.RunStatusCompleted:
 			parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+		case detail.Status == api.RunStatusQueued:
+			parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
 		case detail.Status == api.RunStatusFailed:
-			if curIdx >= 0 && i < curIdx {
-				parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
-			} else if curIdx >= 0 && i == curIdx {
-				parts = append(parts, theme.StepFailed.Render(fmt.Sprintf("[✗ %s]", label)))
+			if curIdx >= 0 {
+				if i < curIdx {
+					parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+				} else if i == curIdx {
+					parts = append(parts, theme.StepFailed.Render(fmt.Sprintf("[✗ %s]", label)))
+				} else {
+					parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
+				}
+			} else if maxRecordedIdx >= 0 {
+				failIdx := maxRecordedIdx + 1
+				if recorded[i] {
+					parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
+				} else if i == failIdx {
+					parts = append(parts, theme.StepFailed.Render(fmt.Sprintf("[✗ %s]", label)))
+				} else {
+					parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
+				}
 			} else {
 				parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
 			}
 		case detail.Status == api.RunStatusRunning:
-			if curIdx >= 0 && i < curIdx {
+			activeIdx := curIdx
+			if activeIdx < 0 {
+				if maxRecordedIdx >= 0 {
+					activeIdx = maxRecordedIdx + 1
+					if activeIdx >= len(workflowPhases) {
+						activeIdx = len(workflowPhases) - 1
+					}
+				} else {
+					activeIdx = 0
+				}
+			}
+			if i < activeIdx {
 				parts = append(parts, theme.StepDone.Render(fmt.Sprintf("[✓ %s]", label)))
-			} else if curIdx >= 0 && i == curIdx {
+			} else if i == activeIdx {
 				parts = append(parts, theme.StepActive.Render(fmt.Sprintf("[● %s]", label)))
 			} else {
 				parts = append(parts, theme.StepPending.Render(fmt.Sprintf("[· %s]", label)))
@@ -494,10 +630,10 @@ func writeTokenUsageSection(buf *bytes.Buffer, usage api.RunTokenUsage, theme re
 		render.RenderCacheGauge(usage.CacheHitRate, render.DefaultCacheBarWidth, theme),
 	)
 	fmt.Fprintf(buf, "  Total:     %s\n", formatTokenSummaryLine(usage.TokenUsageSummary))
-	if usage.Solver != nil {
+	if usage.Solver.HasUsage() {
 		fmt.Fprintf(buf, "  Solver:    %s\n", formatTokenSummaryLine(*usage.Solver))
 	}
-	if usage.Improver != nil {
+	if usage.Improver.HasUsage() {
 		fmt.Fprintf(buf, "  Improver:  %s\n", formatTokenSummaryLine(*usage.Improver))
 	}
 }
@@ -542,7 +678,7 @@ func writeDeliverableSummary(buf *bytes.Buffer, d api.RolloutResult, theme rende
 		sort.Strings(names)
 		entries := make([]string, 0, len(names))
 		for _, name := range names {
-			chars := len([]rune(d.Artifacts[name]))
+			chars := api.UTF16Len(d.Artifacts[name])
 			if meta, ok := d.ArtifactMetadata[name]; ok {
 				chars = meta.Chars
 			}
@@ -554,10 +690,13 @@ func writeDeliverableSummary(buf *bytes.Buffer, d api.RolloutResult, theme rende
 	}
 }
 
-func writeReflectionSummary(buf *bytes.Buffer, ref api.ReflectOutput, theme render.Theme) {
-	fmt.Fprintf(buf, "  Adopt:      %t  libraryAction=%s\n", ref.AdoptCandidate, ref.LibraryAction)
+func writeReflectionSummary(buf *bytes.Buffer, ref api.ReflectOutput, lib effectiveLibraryDisplay, theme render.Theme) {
+	fmt.Fprintf(buf, "  Adopt:      %t  libraryAction=%s\n", ref.AdoptCandidate, lib.actionLabel())
 	if strings.TrimSpace(ref.AdoptReasoning) != "" {
 		fmt.Fprintf(buf, "  Reasoning:  %s\n", render.SingleLine(ref.AdoptReasoning))
+	}
+	if len(lib.guardReasons) > 0 {
+		fmt.Fprintf(buf, "  Guards:     %s\n", strings.Join(lib.guardReasons, "; "))
 	}
 	if len(ref.Attributions) > 0 {
 		fmt.Fprintln(buf, "  Attributions:")
@@ -571,13 +710,13 @@ func writeReflectionSummary(buf *bytes.Buffer, ref api.ReflectOutput, theme rend
 			)
 		}
 	}
-	if ref.LibraryEntry != nil {
+	if lib.action == api.LibraryActionCommit && lib.entry != nil {
 		fmt.Fprintf(
 			buf,
 			"  Lesson:     [%s] cue=%s | lesson=%s\n",
-			render.RenderConfidenceBadge(ref.LibraryEntry.Confidence, theme),
-			render.SingleLine(ref.LibraryEntry.Cue),
-			render.SingleLine(ref.LibraryEntry.Lesson),
+			render.RenderConfidenceBadge(lib.entry.Confidence, theme),
+			render.SingleLine(lib.entry.Cue),
+			render.SingleLine(lib.entry.Lesson),
 		)
 	}
 }
@@ -597,6 +736,10 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
 			return
 		}
+		cacheDisplay := "-"
+		if rollout.Metrics.TokenUsage.HasUsage() {
+			cacheDisplay = render.RenderCacheGauge(rollout.Metrics.TokenUsage.CacheHitRate, render.DefaultCacheBarWidth, theme)
+		}
 		fmt.Fprintf(
 			buf,
 			"    status=%s submitted=%t turns=%d toolCalls=%d toolErrors=%d hookBlocks=%d compactions=%d cache=%s\n",
@@ -607,7 +750,7 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			rollout.Metrics.ToolErrors,
 			rollout.Metrics.HookBlocks,
 			rollout.Metrics.CompactionCount,
-			render.RenderCacheGauge(rollout.Metrics.TokenUsage.CacheHitRate, render.DefaultCacheBarWidth, theme),
+			cacheDisplay,
 		)
 		if rollout.FinalSummary != nil && strings.TrimSpace(*rollout.FinalSummary) != "" {
 			fmt.Fprintf(buf, "    summary: %s\n", render.SingleLine(*rollout.FinalSummary))
@@ -623,6 +766,10 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
 			return
 		}
+		cacheDisplay := "-"
+		if propose.TokenUsage.HasUsage() {
+			cacheDisplay = render.FormatPercent(propose.TokenUsage.CacheHitRate)
+		}
 		fmt.Fprintf(
 			buf,
 			"    role=%s attempts=%d fallback=%t changes=%d cache=%s\n",
@@ -630,7 +777,7 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			propose.Attempts,
 			propose.FallbackUsed,
 			len(propose.Diff.Changes),
-			render.FormatPercent(propose.TokenUsage.CacheHitRate),
+			cacheDisplay,
 		)
 		if strings.TrimSpace(propose.Hypothesis) != "" {
 			fmt.Fprintf(buf, "    hypothesis: %s\n", render.SingleLine(propose.Hypothesis))
@@ -643,6 +790,10 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
 			return
 		}
+		cacheDisplay := "-"
+		if compose.TokenUsage.HasUsage() {
+			cacheDisplay = render.FormatPercent(compose.TokenUsage.CacheHitRate)
+		}
 		fmt.Fprintf(
 			buf,
 			"    decision=%s skippedLlm=%t attempts=%d fallback=%t cache=%s\n",
@@ -650,7 +801,7 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			compose.SkippedLLM,
 			compose.Attempts,
 			compose.FallbackUsed,
-			render.FormatPercent(compose.TokenUsage.CacheHitRate),
+			cacheDisplay,
 		)
 		if strings.TrimSpace(compose.Reasoning) != "" {
 			fmt.Fprintf(buf, "    reasoning: %s\n", render.SingleLine(compose.Reasoning))
@@ -663,21 +814,26 @@ func writeStepRecord(buf *bytes.Buffer, step api.RunStepRecord, theme render.The
 			fmt.Fprintf(buf, "    %s\n", theme.Error.Render("decode error: "+err.Error()))
 			return
 		}
+		stepLib := resolveEffectiveLibraryFromStep(ref)
+		cacheDisplay := "-"
+		if ref.TokenUsage.HasUsage() {
+			cacheDisplay = render.FormatPercent(ref.TokenUsage.CacheHitRate)
+		}
 		fmt.Fprintf(
 			buf,
 			"    decision=%s adopted=%t libraryAction=%s attempts=%d fallback=%t cache=%s\n",
 			render.RenderDecisionBadge(ref.Decision, theme),
 			ref.Adopted,
-			ref.EffectiveLibraryAction,
+			stepLib.actionLabel(),
 			ref.Attempts,
 			ref.FallbackUsed,
-			render.FormatPercent(ref.TokenUsage.CacheHitRate),
+			cacheDisplay,
 		)
-		if len(ref.GuardReasons) > 0 {
+		if len(ref.GuardReasons) > 0 && ref.Reflection == nil {
 			fmt.Fprintf(buf, "    guards: %s\n", strings.Join(ref.GuardReasons, "; "))
 		}
 		if ref.Reflection != nil {
-			writeReflectionSummary(buf, *ref.Reflection, theme)
+			writeReflectionSummary(buf, *ref.Reflection, stepLib, theme)
 		}
 
 	default:

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
 )
@@ -64,6 +65,9 @@ func LoadPrompt(
 		if len(raw) > maxPromptReadBytes {
 			return "", usageError(fmt.Errorf("prompt exceeds maximum read size of %d bytes", maxPromptReadBytes))
 		}
+		if !utf8.Valid(raw) {
+			return "", usageError(errors.New("prompt must be valid UTF-8 text"))
+		}
 		content = string(raw)
 	}
 
@@ -115,10 +119,16 @@ func parseExplicitFiles(specs []string) (map[string]string, error) {
 		if err := api.ValidateVirtualFilename(virtualName); err != nil {
 			return nil, usageError(fmt.Errorf("invalid --file virtual name %q: %w", virtualName, err))
 		}
+		if _, exists := out[virtualName]; exists {
+			return nil, usageError(fmt.Errorf("duplicate --file virtual path %q", virtualName))
+		}
 
 		data, err := readBoundedFile(localPath, api.MaxSingleFileBytes)
 		if err != nil {
 			return nil, usageError(fmt.Errorf("read --file %q (%s): %w", virtualName, localPath, err))
+		}
+		if !utf8.Valid(data) {
+			return nil, usageError(fmt.Errorf("file %q must be valid UTF-8 text", virtualName))
 		}
 		if err := api.ValidateFileSize(virtualName, len(data)); err != nil {
 			return nil, usageError(err)
@@ -189,6 +199,9 @@ func collectFilesDir(filesDir string, overrides map[string]string, dest map[stri
 		data, readErr := readBoundedFile(path, api.MaxSingleFileBytes)
 		if readErr != nil {
 			return usageError(fmt.Errorf("read file %q in --files-dir: %w", virtualName, readErr))
+		}
+		if !utf8.Valid(data) {
+			return usageError(fmt.Errorf("file %q in --files-dir must be valid UTF-8 text", virtualName))
 		}
 		if err := api.ValidateFileSize(virtualName, len(data)); err != nil {
 			return usageError(err)

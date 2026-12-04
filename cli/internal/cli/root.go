@@ -199,6 +199,14 @@ func defaultSleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+var nonTTYCharDevices = []string{
+	os.DevNull,
+	"/dev/zero",
+	"/dev/full",
+	"/dev/random",
+	"/dev/urandom",
+}
+
 func isCharDevice(f *os.File) bool {
 	if f == nil {
 		return false
@@ -210,8 +218,10 @@ func isCharDevice(f *os.File) bool {
 	if (info.Mode() & os.ModeCharDevice) == 0 {
 		return false
 	}
-	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, devNull) {
-		return false
+	for _, devPath := range nonTTYCharDevices {
+		if devInfo, statErr := os.Stat(devPath); statErr == nil && os.SameFile(info, devInfo) {
+			return false
+		}
 	}
 	return true
 }

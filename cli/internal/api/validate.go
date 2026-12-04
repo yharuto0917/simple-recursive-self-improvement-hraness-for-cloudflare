@@ -1,12 +1,15 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Validation and query bounds matching Workers src/http/validators.ts,
@@ -55,8 +58,8 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// utf16Len returns the string length in UTF-16 code units, matching JavaScript String.length.
-func utf16Len(s string) int {
+// UTF16Len returns the string length in UTF-16 code units, matching JavaScript String.length.
+func UTF16Len(s string) int {
 	n := 0
 	for _, r := range s {
 		if r > 0xFFFF {
@@ -100,10 +103,27 @@ func ValidateAPIURL(raw string) (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("invalid API URL %q: scheme must be http or https", raw)
 	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid API URL %q: embedded userinfo/credentials are not allowed", raw)
+	}
 	if u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("invalid API URL %q: host is required", raw)
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("invalid API URL %q: port must not be empty", raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return "", fmt.Errorf("invalid API URL %q: port %q must be numeric", raw, portStr)
+			}
+		}
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("invalid API URL %q: port %q must be between 1 and 65535", raw, portStr)
+		}
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(trimmed, "#") {
 		return "", fmt.Errorf("invalid API URL %q: query string and fragment are not allowed", raw)
 	}
 
@@ -140,7 +160,7 @@ func ValidateVirtualFilename(name string) error {
 	if name == "" {
 		return errors.New("filename must be a non-empty string")
 	}
-	if utf16Len(name) > MaxFilenameChars {
+	if UTF16Len(name) > MaxFilenameChars {
 		return fmt.Errorf("filename %q exceeds maximum length of %d characters", name, MaxFilenameChars)
 	}
 	if hasControlChar(name) {
@@ -165,11 +185,14 @@ func ValidateVirtualFilename(name string) error {
 
 // ValidateTaskID validates taskId matching src/http/validators.ts.
 func ValidateTaskID(taskID string) error {
+	if !utf8.ValidString(taskID) {
+		return errors.New("taskId must be valid UTF-8")
+	}
 	if hasControlChar(taskID) {
 		return errors.New("taskId must not contain control characters")
 	}
 	trimmed := strings.TrimSpace(taskID)
-	n := utf16Len(trimmed)
+	n := UTF16Len(trimmed)
 	if n < 1 || n > MaxTaskIDChars {
 		return fmt.Errorf("taskId must be between 1 and %d characters after trimming", MaxTaskIDChars)
 	}
@@ -178,8 +201,11 @@ func ValidateTaskID(taskID string) error {
 
 // ValidatePrompt validates prompt matching src/http/validators.ts.
 func ValidatePrompt(prompt string) error {
+	if !utf8.ValidString(prompt) {
+		return errors.New("prompt must be valid UTF-8")
+	}
 	trimmed := strings.TrimSpace(prompt)
-	n := utf16Len(trimmed)
+	n := UTF16Len(trimmed)
 	if n < 1 || n > MaxPromptChars {
 		return fmt.Errorf("prompt must be between 1 and %d characters after trimming", MaxPromptChars)
 	}
@@ -218,7 +244,11 @@ func ValidateFiles(files map[string]string) error {
 		if err := ValidateVirtualFilename(name); err != nil {
 			return fmt.Errorf("invalid filename %q: %w", name, err)
 		}
-		fileBytes := len(files[name])
+		content := files[name]
+		if !utf8.ValidString(content) {
+			return fmt.Errorf("file %q content must be valid UTF-8", name)
+		}
+		fileBytes := len(content)
 		if err := ValidateFileSize(name, fileBytes); err != nil {
 			return err
 		}
@@ -266,6 +296,13 @@ func ValidateEnqueueTaskRequest(req EnqueueTaskRequest) error {
 			}
 		}
 	}
+	marshaled, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("encode enqueue task request: %w", err)
+	}
+	if len(marshaled) > MaxTaskBodyBytes {
+		return fmt.Errorf("request body exceeds maximum allowed size of %d bytes (got %d)", MaxTaskBodyBytes, len(marshaled))
+	}
 	return nil
 }
 
@@ -273,6 +310,13 @@ func ValidateEnqueueTaskRequest(req EnqueueTaskRequest) error {
 func ValidateConfigPatchRequest(req ConfigPatchRequest) error {
 	if !req.HasChanges() {
 		return errors.New("config patch must specify at least one of: solverModel, improverModel, maxToolTurns")
+	}
+	marshaled, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("encode config patch request: %w", err)
+	}
+	if len(marshaled) > MaxConfigBodyBytes {
+		return fmt.Errorf("config patch body exceeds maximum allowed size of %d bytes (got %d)", MaxConfigBodyBytes, len(marshaled))
 	}
 	if req.SolverModel.Present && req.SolverModel.Value != nil {
 		if err := ValidateModelName(*req.SolverModel.Value); err != nil {

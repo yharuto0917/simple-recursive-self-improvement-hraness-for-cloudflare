@@ -67,7 +67,7 @@ func newHarnessCmd(r *runner) *cobra.Command {
 	f := cmd.Flags()
 	f.IntVar(&limit, "limit", api.DefaultHarnessLimit, "Maximum number of versions to fetch (1..100)")
 	f.BoolVar(&includeHarness, "include-harness", false, "Include full harness tree for historical versions")
-	f.IntVar(&diffVersion, "diff", 0, "Show colored diff for a specific harness version")
+	f.IntVar(&diffVersion, "diff", 0, "Show colored diff for a specific harness version (validates version exists in --json mode)")
 	return cmd
 }
 

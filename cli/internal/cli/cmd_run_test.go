@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -415,6 +416,8 @@ func TestRunWatchAndMutualExclusion(t *testing.T) {
 			{"run", "--prompt", "hi", "--max-tool-turns", "31"},
 			{"run", "--prompt", "hi", "--solver-model", "INVALID MODEL"},
 			{"run", "--prompt", "hi", "--files-dir", ""},
+			{"run", "--prompt", "hi", "--poll-interval", "0s"},
+			{"run", "--prompt", "hi", "--poll-interval", "-1s"},
 		}
 
 		for _, args := range cases {
@@ -526,6 +529,19 @@ func TestTUICommand(t *testing.T) {
 		}
 	})
 
+	t.Run("devzero treated as non-TTY when present", func(t *testing.T) {
+		t.Parallel()
+		devZero, err := os.Open("/dev/zero")
+		if err != nil {
+			t.Skipf("/dev/zero unavailable on host: %v", err)
+		}
+		defer devZero.Close()
+
+		if isCharDevice(devZero) {
+			t.Fatalf("expected isCharDevice(/dev/zero) == false")
+		}
+	})
+
 	t.Run("rejects --json, invalid --run-id, and non-positive --poll-interval with exit 2", func(t *testing.T) {
 		t.Parallel()
 
@@ -546,6 +562,381 @@ func TestTUICommand(t *testing.T) {
 			if code != ExitUsageError {
 				t.Fatalf("args %v: expected exit 2, got %d (stderr=%q)", args, code, stderr.String())
 			}
+		}
+	})
+}
+
+func TestRunPollIntervalAndBodySizePreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("run --wait --poll-interval passes custom interval to Sleep", func(t *testing.T) {
+		t.Parallel()
+		var polls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+					RunID:  testRunID,
+					Domain: "ci",
+					TaskID: "poll-1",
+					Status: api.RunStatusQueued,
+				})
+				return
+			}
+			status := api.RunStatusRunning
+			if polls.Add(1) >= 2 {
+				status = api.RunStatusCompleted
+			}
+			_ = json.NewEncoder(w).Encode(api.RunDetailResponse{
+				Domain: "ci",
+				RunSummary: api.RunSummary{
+					RunID:      testRunID,
+					TaskID:     "poll-1",
+					Status:     status,
+					Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		var gotSleeps []time.Duration
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"--domain", "ci",
+			"run",
+			"--task-id", "poll-1",
+			"--prompt", "Custom poll interval",
+			"--wait",
+			"--poll-interval", "750ms",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			Sleep: func(_ context.Context, d time.Duration) error {
+				gotSleeps = append(gotSleeps, d)
+				return nil
+			},
+		})
+		if code != ExitSuccess {
+			t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr.String())
+		}
+		if len(gotSleeps) != 1 || gotSleeps[0] != 750*time.Millisecond {
+			t.Fatalf("sleep intervals = %v, want [750ms]", gotSleeps)
+		}
+	})
+
+	t.Run("run --watch --poll-interval passes custom interval to TUILauncher", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+				RunID:  testRunID,
+				Domain: "watch-dom",
+				TaskID: "watch-poll",
+				Status: api.RunStatusQueued,
+			})
+		}))
+		defer srv.Close()
+
+		var gotOpts TUILaunchOptions
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"--domain", "watch-dom",
+			"run",
+			"--prompt", "Watch with interval",
+			"--watch",
+			"--poll-interval", "5s",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			IsTerminal: func() bool { return true },
+			LaunchTUI: func(_ context.Context, _ *api.Client, opts TUILaunchOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		})
+		if code != ExitSuccess {
+			t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr.String())
+		}
+		if gotOpts.PollInterval != 5*time.Second {
+			t.Fatalf("PollInterval = %s, want 5s", gotOpts.PollInterval)
+		}
+	})
+
+	t.Run("marshaled request body exceeding 512 KiB via JSON escape expansion exits 2 before HTTP request", func(t *testing.T) {
+		t.Parallel()
+		hitServer := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hitServer = true
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		// 100 KiB of ASCII control character '\x01' (valid UTF-8, <= 128 KiB single, <= 384 KiB total)
+		// expands 6x to "\u0001" (~600 KiB) when marshaled to JSON (> 512 KiB MaxTaskBodyBytes).
+		escapedPath := filepath.Join(dir, "ctrl.txt")
+		if err := os.WriteFile(escapedPath, bytes.Repeat([]byte{0x01}, 100*1024), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"run",
+			"--prompt", "Check body size cap",
+			"--file", "ctrl.txt=" + escapedPath,
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+		})
+		if code != ExitUsageError {
+			t.Fatalf("expected exit 2 on >512KiB marshaled body, got %d (stderr=%q)", code, stderr.String())
+		}
+		if hitServer {
+			t.Fatalf("must not hit server when marshaled request exceeds MaxTaskBodyBytes")
+		}
+	})
+}
+
+func TestRunWaitTransientErrorResilience(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transient 503 and 429 recover and reset retry budget on intermediate success", func(t *testing.T) {
+		t.Parallel()
+		var pollAttempt atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+					RunID:  testRunID,
+					Domain: "ci",
+					TaskID: "retry-ok",
+					Status: api.RunStatusQueued,
+				})
+				return
+			}
+			switch pollAttempt.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"temporary 503"}}`))
+			case 2:
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"rate limited"}}`))
+			case 3:
+				// Intermediate success resets consecutive error counter to 0.
+				_ = json.NewEncoder(w).Encode(api.RunDetailResponse{
+					Domain: "ci",
+					RunSummary: api.RunSummary{
+						RunID:       testRunID,
+						TaskID:      "retry-ok",
+						Status:      api.RunStatusRunning,
+						CurrentStep: strPtr(api.PhaseCompose),
+						Timestamps:  api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+					},
+				})
+			case 4:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"transient again"}}`))
+			default:
+				_ = json.NewEncoder(w).Encode(api.RunDetailResponse{
+					Domain: "ci",
+					RunSummary: api.RunSummary{
+						RunID:      testRunID,
+						TaskID:     "retry-ok",
+						Status:     api.RunStatusCompleted,
+						Timestamps: api.RunTimestamps{CreatedAt: "2026-12-04T10:00:00Z"},
+					},
+				})
+			}
+		}))
+		defer srv.Close()
+
+		var sleeps []time.Duration
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"--domain", "ci",
+			"run",
+			"--task-id", "retry-ok",
+			"--prompt", "Retry transient errors",
+			"--wait",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			Sleep: func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			},
+		})
+		if code != ExitSuccess {
+			t.Fatalf("expected exit 0 after transient recovery, got %d (stderr=%q)", code, stderr.String())
+		}
+		wantSleeps := []time.Duration{2 * time.Second, 4 * time.Second, 2 * time.Second, 2 * time.Second}
+		if len(sleeps) != len(wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+		}
+		for i, want := range wantSleeps {
+			if sleeps[i] != want {
+				t.Fatalf("sleeps[%d] = %s, want %s (all=%v)", i, sleeps[i], want, sleeps)
+			}
+		}
+		if !strings.Contains(stderr.String(), "Warning: transient error polling") {
+			t.Fatalf("expected retry warning on stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("permanent 404 fails immediately on first poll without retry", func(t *testing.T) {
+		t.Parallel()
+		var pollCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+					RunID:  testRunID,
+					Domain: "ci",
+					TaskID: "missing",
+					Status: api.RunStatusQueued,
+				})
+				return
+			}
+			pollCount.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"RUN_NOT_FOUND","message":"run not found"}}`))
+		}))
+		defer srv.Close()
+
+		sleepCount := 0
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"--domain", "ci",
+			"run",
+			"--prompt", "Missing run",
+			"--wait",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			Sleep: func(_ context.Context, _ time.Duration) error {
+				sleepCount++
+				return nil
+			},
+		})
+		if code != ExitRuntimeError {
+			t.Fatalf("expected exit 1 on 404, got %d", code)
+		}
+		if pollCount.Load() != 1 || sleepCount != 0 {
+			t.Fatalf("expected 1 poll and 0 sleeps on 404, got polls=%d sleeps=%d", pollCount.Load(), sleepCount)
+		}
+	})
+
+	t.Run("more than 5 consecutive 503 errors exits 1", func(t *testing.T) {
+		t.Parallel()
+		var pollCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+					RunID:  testRunID,
+					Domain: "ci",
+					TaskID: "always-503",
+					Status: api.RunStatusQueued,
+				})
+				return
+			}
+			pollCount.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"service down"}}`))
+		}))
+		defer srv.Close()
+
+		var sleeps []time.Duration
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"--api-url", srv.URL,
+			"--domain", "ci",
+			"run",
+			"--prompt", "Always 503",
+			"--wait",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			Sleep: func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			},
+		})
+		if code != ExitRuntimeError {
+			t.Fatalf("expected exit 1 after exhausting retries, got %d", code)
+		}
+		if pollCount.Load() != 6 || len(sleeps) != 5 {
+			t.Fatalf("expected 6 polls and 5 sleeps, got polls=%d sleeps=%v", pollCount.Load(), sleeps)
+		}
+		wantSleeps := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
+		for i, want := range wantSleeps {
+			if sleeps[i] != want {
+				t.Fatalf("sleeps[%d] = %s, want %s (all=%v)", i, sleeps[i], want, sleeps)
+			}
+		}
+	})
+
+	t.Run("canceled context fails immediately without retrying", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		var pollCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(api.EnqueueTaskResponse{
+					RunID:  testRunID,
+					Domain: "ci",
+					TaskID: "cancel-me",
+					Status: api.RunStatusQueued,
+				})
+				// Cancel context immediately after enqueue so the first poll sees canceled ctx.
+				cancel()
+				return
+			}
+			pollCount.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		sleepCount := 0
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"--api-url", srv.URL,
+			"--domain", "ci",
+			"run",
+			"--prompt", "Cancel ctx",
+			"--wait",
+		}, Dependencies{
+			Stdout:     &stdout,
+			Stderr:     &stderr,
+			HTTPClient: srv.Client(),
+			Sleep: func(_ context.Context, _ time.Duration) error {
+				sleepCount++
+				return nil
+			},
+		})
+		if code != ExitRuntimeError {
+			t.Fatalf("expected exit 1 on canceled ctx, got %d", code)
+		}
+		if sleepCount != 0 || pollCount.Load() != 0 {
+			t.Fatalf("expected immediate exit on canceled ctx without retry/sleep, got polls=%d sleeps=%d", pollCount.Load(), sleepCount)
 		}
 	})
 }

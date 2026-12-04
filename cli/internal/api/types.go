@@ -185,11 +185,21 @@ type TokenUsageSummary struct {
 	CacheHitCalls        int     `json:"cacheHitCalls"`
 }
 
+// HasUsage reports whether LLM calls or tokens were recorded.
+func (s *TokenUsageSummary) HasUsage() bool {
+	return s != nil && (s.LLMCalls > 0 || s.TotalTokens > 0)
+}
+
 // RunTokenUsage matches src/llm/types.ts RunTokenUsage (flattened totals + solver/improver breakdown).
 type RunTokenUsage struct {
 	TokenUsageSummary
 	Solver   *TokenUsageSummary `json:"solver,omitempty"`
 	Improver *TokenUsageSummary `json:"improver,omitempty"`
+}
+
+// HasUsage reports whether LLM calls or tokens were recorded across total, solver, or improver usage.
+func (u *RunTokenUsage) HasUsage() bool {
+	return u != nil && (u.LLMCalls > 0 || u.TotalTokens > 0 || u.Solver.HasUsage() || u.Improver.HasUsage())
 }
 
 // RunConfig matches src/harness/types.ts RunConfig.

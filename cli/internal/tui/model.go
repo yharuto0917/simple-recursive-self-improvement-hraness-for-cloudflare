@@ -13,11 +13,30 @@ import (
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
 )
 
+const (
+	errKeyPatch   = "patch"
+	errKeyRuns    = "runs"
+	errKeyDetail  = "detail"
+	errKeyHarness = "harness"
+	errKeyLibrary = "library"
+	errKeyConfig  = "config"
+)
+
+var errKeyOrder = [...]string{
+	errKeyPatch,
+	errKeyRuns,
+	errKeyDetail,
+	errKeyHarness,
+	errKeyLibrary,
+	errKeyConfig,
+}
+
 // Model is the root Bubble Tea v2 model coordinating tabs, polling, and modals.
 type Model struct {
 	client  Client
 	opts    Options
 	baseCtx context.Context
+	cancel  context.CancelFunc
 	now     func() time.Time
 	theme   render.Theme
 
@@ -45,6 +64,7 @@ type Model struct {
 	pollScheduled       bool
 	pollToken           uint64
 	pendingInitialRunID string
+	inFlightDetailRunID string
 	lastUpdated         time.Time
 
 	runsSeq        uint64
@@ -54,7 +74,7 @@ type Model struct {
 	configSeq      uint64
 	configPatchSeq uint64
 
-	errMsg        string
+	errs          map[string]string
 	toastMsg      string
 	toastIsError  bool
 	toastID       uint64
@@ -69,22 +89,21 @@ func NewModel(client Client, opts Options) Model {
 	theme := render.DefaultTheme()
 	layout := ComputeLayout(DefaultWidth, DefaultHeight)
 
-	sp := spinner.New(
-		spinner.WithSpinner(spinner.MiniDot),
-		spinner.WithStyle(theme.LiveBadge),
-	)
+	// Leave spinner unstyled so layout/tab renderers apply a single style without nested ANSI resets.
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 
 	runsTab := NewRunsTab(theme)
-	runsTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+	runsTab.SetSize(layout.ListInnerWidth, layout.ListInnerHeight, layout.DetailInnerWidth, layout.DetailInnerHeight)
 	runsTab.SetSpinnerView(sp.View())
 
 	harnessTab := NewHarnessTab(theme)
-	harnessTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+	harnessTab.SetSize(layout.ListInnerWidth, layout.ListInnerHeight, layout.DetailInnerWidth, layout.DetailInnerHeight)
 
 	libraryTab := NewLibraryTab(theme)
-	libraryTab.SetSize(layout.DetailInnerWidth, layout.DetailInnerHeight)
+	libraryTab.SetSize(layout.ListInnerWidth, layout.ListInnerHeight, layout.DetailInnerWidth, layout.DetailInnerHeight)
 
 	configModal := NewConfigModal(theme)
+	configModal.SetSize(layout.Width, layout.Height)
 
 	m := Model{
 		client:              client,
@@ -103,6 +122,7 @@ func NewModel(client Client, opts Options) Model {
 		configModal:         configModal,
 		spinner:             sp,
 		pendingInitialRunID: norm.InitialRunID,
+		errs:                make(map[string]string),
 		toastDuration:       DefaultToastDuration,
 		// Pre-allocate initial request sequence numbers here because Init has a value receiver.
 		runsSeq:    1,
@@ -113,7 +133,9 @@ func NewModel(client Client, opts Options) Model {
 
 	if norm.InitialRunID != "" {
 		m.runDetailSeq = 1
+		m.inFlightDetailRunID = norm.InitialRunID
 		m.runsTab.SetLoadingDetail(norm.InitialRunID, true)
+		m.runsTab.PinInitialRun(norm.InitialRunID)
 	}
 	return m
 }
@@ -136,9 +158,13 @@ func Run(ctx context.Context, client Client, opts Options) error {
 		ctx = context.Background()
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	m := NewModel(client, norm)
-	m.baseCtx = ctx
-	p := tea.NewProgram(m, tea.WithContext(ctx))
+	m.baseCtx = runCtx
+	m.cancel = cancel
+	p := tea.NewProgram(m, tea.WithContext(runCtx))
 	_, err := p.Run()
 	return err
 }
@@ -226,7 +252,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// View renders the Bubble Tea v2 alternate-screen view.
+// View renders the Bubble Tea v2 alternate-screen view purely without mutating state.
 func (m Model) View() tea.View {
 	var content string
 	switch {
@@ -243,7 +269,7 @@ func (m Model) View() tea.View {
 		footer := RenderFooter(FooterData{
 			ActiveTab:    m.activeTab,
 			Focus:        m.focus,
-			ErrorMessage: m.errMsg,
+			ErrorMessage: m.activeError(),
 			ToastMessage: m.toastMsg,
 			ToastIsError: m.toastIsError,
 		}, m.layout.Width, m.theme)
@@ -255,9 +281,46 @@ func (m Model) View() tea.View {
 	return v
 }
 
+func (m *Model) setError(key, msg string) {
+	next := make(map[string]string, len(m.errs)+1)
+	for k, v := range m.errs {
+		next[k] = v
+	}
+	next[key] = msg
+	m.errs = next
+}
+
+func (m *Model) clearError(key string) {
+	if _, exists := m.errs[key]; !exists {
+		return
+	}
+	next := make(map[string]string, len(m.errs))
+	for k, v := range m.errs {
+		if k != key {
+			next[k] = v
+		}
+	}
+	m.errs = next
+}
+
+func (m *Model) clearAllErrors() {
+	if len(m.errs) == 0 {
+		return
+	}
+	m.errs = make(map[string]string)
+}
+
+func (m Model) activeError() string {
+	for _, k := range errKeyOrder {
+		if msg := m.errs[k]; msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
 func (m *Model) applyTheme(theme render.Theme) {
 	m.theme = theme
-	m.spinner.Style = theme.LiveBadge
 	m.runsTab.SetTheme(theme)
 	m.harnessTab.SetTheme(theme)
 	m.libraryTab.SetTheme(theme)
@@ -265,9 +328,10 @@ func (m *Model) applyTheme(theme render.Theme) {
 }
 
 func (m *Model) syncTabSizes() {
-	m.runsTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
-	m.harnessTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
-	m.libraryTab.SetSize(m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.runsTab.SetSize(m.layout.ListInnerWidth, m.layout.ListInnerHeight, m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.harnessTab.SetSize(m.layout.ListInnerWidth, m.layout.ListInnerHeight, m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.libraryTab.SetSize(m.layout.ListInnerWidth, m.layout.ListInnerHeight, m.layout.DetailInnerWidth, m.layout.DetailInnerHeight)
+	m.configModal.SetSize(m.layout.Width, m.layout.Height)
 }
 
 func (m Model) headerData() HeaderData {
@@ -293,7 +357,7 @@ func (m Model) headerData() HeaderData {
 	}
 }
 
-func (m *Model) renderActiveTabPanes() (string, string) {
+func (m Model) renderActiveTabPanes() (string, string) {
 	switch m.activeTab {
 	case TabHarness:
 		return m.harnessTab.RenderList(m.layout.ListInnerWidth, m.layout.ListInnerHeight),
@@ -307,6 +371,23 @@ func (m *Model) renderActiveTabPanes() (string, string) {
 	}
 }
 
+func (m *Model) requestRunDetail(runID string) tea.Cmd {
+	if m.inFlightDetailRunID != "" && m.inFlightDetailRunID != runID {
+		m.runsTab.SetLoadingDetail(m.inFlightDetailRunID, false)
+	}
+	m.runDetailSeq++
+	m.inFlightDetailRunID = runID
+	m.runsTab.SetLoadingDetail(runID, true)
+	return fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, runID, m.runDetailSeq, m.now)
+}
+
+func (m Model) quitCmd() tea.Cmd {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	return tea.Quit
+}
+
 func (m Model) handlePollTick(msg pollTickMsg) (tea.Model, tea.Cmd) {
 	if msg.token != m.pollToken || !m.isLive || m.client == nil {
 		return m, nil
@@ -318,11 +399,7 @@ func (m Model) handlePollTick(msg pollTickMsg) (tea.Model, tea.Cmd) {
 		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
 	}
 	if selID := m.runsTab.SelectedRunID(); selID != "" && m.runsTab.IsSelectedActive() {
-		m.runDetailSeq++
-		cmds = append(
-			cmds,
-			fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
-		)
+		cmds = append(cmds, m.requestRunDetail(selID))
 	}
 	return m, tea.Batch(cmds...)
 }
@@ -332,7 +409,7 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.setError(errKeyRuns, msg.err.Error())
 		if m.isLive && !m.pollScheduled {
 			m.pollScheduled = true
 			m.pollToken++
@@ -341,7 +418,7 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.errMsg = ""
+	m.clearError(errKeyRuns)
 	m.lastUpdated = msg.loadedAt
 
 	prevActive := m.wasActive
@@ -349,25 +426,20 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 	m.isLive = nowActive
 	m.wasActive = nowActive
 
-	selID, selChanged := m.runsTab.SetRuns(msg.resp.Runs, m.pendingInitialRunID)
-	if m.pendingInitialRunID != "" && selID == m.pendingInitialRunID {
-		m.pendingInitialRunID = ""
-	}
+	// Always clear pendingInitialRunID after the first runsLoadedMsg completes (found or outside top-N).
+	pending := m.pendingInitialRunID
+	m.pendingInitialRunID = ""
+
+	selID, selChanged := m.runsTab.SetRunsAndPrepareLoading(msg.resp.Runs, pending, m.inFlightDetailRunID)
 
 	var cmds []tea.Cmd
 	transitionedToTerminal := prevActive && !nowActive
 
 	if selID != "" && m.client != nil {
-		needDetail := selChanged ||
-			(!m.runsTab.HasDetail(selID) && !m.runsTab.loadingDetail[selID]) ||
-			transitionedToTerminal
+		alreadyInFlight := m.inFlightDetailRunID == selID
+		needDetail := transitionedToTerminal || (!alreadyInFlight && (selChanged || !m.runsTab.HasDetail(selID)))
 		if needDetail {
-			m.runDetailSeq++
-			m.runsTab.SetLoadingDetail(selID, true)
-			cmds = append(
-				cmds,
-				fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
-			)
+			cmds = append(cmds, m.requestRunDetail(selID))
 		}
 	}
 
@@ -408,15 +480,26 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleRunDetailLoaded(msg runDetailLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.seq != m.runDetailSeq {
+		// Stale response dropped: clear loading indicator if this run is no longer in flight.
+		if msg.runID != m.inFlightDetailRunID {
+			m.runsTab.SetLoadingDetail(msg.runID, false)
+		}
 		return m, nil
 	}
-	m.runsTab.SetLoadingDetail(msg.runID, false)
+	if m.inFlightDetailRunID == msg.runID {
+		m.inFlightDetailRunID = ""
+	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.runsTab.SetLoadingDetail(msg.runID, false)
+		m.setError(errKeyDetail, msg.err.Error())
+		if m.runsTab.pinnedRunID == msg.runID {
+			m.runsTab.ClearPinnedRun()
+		}
 		return m, nil
 	}
-	m.errMsg = ""
+	m.clearError(errKeyDetail)
 	m.lastUpdated = msg.loadedAt
+	// SetDetail clears loadingDetail and rebuilds the viewport once.
 	m.runsTab.SetDetail(msg.runID, msg.resp)
 	return m, nil
 }
@@ -426,10 +509,10 @@ func (m Model) handleHarnessLoaded(msg harnessLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.setError(errKeyHarness, msg.err.Error())
 		return m, nil
 	}
-	m.errMsg = ""
+	m.clearError(errKeyHarness)
 	m.lastUpdated = msg.loadedAt
 	m.harnessTab.SetData(msg.resp)
 	return m, nil
@@ -440,10 +523,10 @@ func (m Model) handleLibraryLoaded(msg libraryLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.setError(errKeyLibrary, msg.err.Error())
 		return m, nil
 	}
-	m.errMsg = ""
+	m.clearError(errKeyLibrary)
 	m.lastUpdated = msg.loadedAt
 	m.libraryTab.SetEntries(msg.resp.Entries)
 	return m, nil
@@ -454,10 +537,10 @@ func (m Model) handleConfigLoaded(msg configLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.setError(errKeyConfig, msg.err.Error())
 		return m, nil
 	}
-	m.errMsg = ""
+	m.clearError(errKeyConfig)
 	m.lastUpdated = msg.loadedAt
 	m.config = msg.resp
 	m.hasConfig = true
@@ -469,14 +552,14 @@ func (m Model) handleConfigPatched(msg configPatchedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.errMsg = msg.err.Error()
+		m.setError(errKeyPatch, msg.err.Error())
 		if m.configModal.IsOpen() {
-			m.configModal.SetError(msg.err.Error())
+			return m, m.configModal.SetError(msg.err.Error())
 		}
 		return m, nil
 	}
 
-	m.errMsg = ""
+	m.clearError(errKeyPatch)
 	m.lastUpdated = msg.loadedAt
 	m.config = msg.resp
 	m.hasConfig = true
@@ -496,7 +579,7 @@ func (m Model) handleConfigPatched(msg configPatchedMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	keyStr := msg.String()
 	if keyStr == "ctrl+c" {
-		return m, tea.Quit
+		return m, m.quitCmd()
 	}
 
 	if m.configModal.IsOpen() {
@@ -504,12 +587,13 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch action {
 		case ConfigModalSubmit:
 			if m.client == nil {
-				m.configModal.SetError("API client is not configured")
-				return m, nil
+				return m, m.configModal.SetError("API client is not configured")
 			}
 			m.configPatchSeq++
 			return m, patchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, req, m.configPatchSeq, m.now)
 		case ConfigModalCancel:
+			// Invalidate stale in-flight PatchConfig responses when user cancels.
+			m.configPatchSeq++
 			return m, nil
 		default:
 			return m, cmd
@@ -521,14 +605,14 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "?", "esc":
 			m.showHelp = false
 		case "q":
-			return m, tea.Quit
+			return m, m.quitCmd()
 		}
 		return m, nil
 	}
 
 	switch keyStr {
 	case "q":
-		return m, tea.Quit
+		return m, m.quitCmd()
 
 	case "?":
 		m.showHelp = true
@@ -558,6 +642,9 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "m":
+		// Invalidate stale in-flight patch responses when re-opening modal.
+		m.configPatchSeq++
+		m.clearError(errKeyPatch)
 		return m, m.configModal.Open(m.config, m.hasConfig)
 
 	case "r":
@@ -604,7 +691,7 @@ func (m Model) triggerManualRefresh() (tea.Model, tea.Cmd) {
 	if m.client == nil {
 		return m, nil
 	}
-	m.errMsg = ""
+	m.clearAllErrors()
 	m.runsSeq++
 	m.harnessSeq++
 	m.librarySeq++
@@ -617,12 +704,7 @@ func (m Model) triggerManualRefresh() (tea.Model, tea.Cmd) {
 		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
 	}
 	if selID := m.runsTab.SelectedRunID(); selID != "" {
-		m.runDetailSeq++
-		m.runsTab.SetLoadingDetail(selID, true)
-		cmds = append(
-			cmds,
-			fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now),
-		)
+		cmds = append(cmds, m.requestRunDetail(selID))
 	}
 	m.toastID++
 	m.toastIsError = false
@@ -674,11 +756,10 @@ func (m Model) handleVerticalNav(delta int) (tea.Model, tea.Cmd) {
 
 	switch m.activeTab {
 	case TabRuns:
+		m.pendingInitialRunID = ""
 		selID, changed := m.runsTab.MoveSelection(delta)
 		if changed && selID != "" && m.client != nil {
-			m.runDetailSeq++
-			m.runsTab.SetLoadingDetail(selID, true)
-			return m, fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now)
+			return m, m.requestRunDetail(selID)
 		}
 	case TabHarness:
 		m.harnessTab.MoveSelection(delta)
@@ -738,9 +819,7 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	m.focus = FocusDetail
 	if m.activeTab == TabRuns && m.client != nil {
 		if selID := m.runsTab.SelectedRunID(); selID != "" {
-			m.runDetailSeq++
-			m.runsTab.SetLoadingDetail(selID, true)
-			return m, fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, selID, m.runDetailSeq, m.now)
+			return m, m.requestRunDetail(selID)
 		}
 	}
 	return m, nil

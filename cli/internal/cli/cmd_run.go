@@ -3,10 +3,17 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/api"
+)
+
+const (
+	maxWaitConsecutiveTransientErrors = 5
+	maxWaitRetryBackoff               = 30 * time.Second
 )
 
 func newRunCmd(r *runner) *cobra.Command {
@@ -21,6 +28,7 @@ func newRunCmd(r *runner) *cobra.Command {
 		maxToolTurns  int
 		watch         bool
 		wait          bool
+		pollInterval  time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -38,6 +46,14 @@ func newRunCmd(r *runner) *cobra.Command {
 			}
 			if watch && cfg.JSON {
 				return usageError(errors.New("cannot specify both --watch and --json"))
+			}
+
+			effectivePollInterval := r.deps.PollInterval
+			if cmd.Flags().Changed("poll-interval") {
+				if pollInterval <= 0 {
+					return usageError(fmt.Errorf("--poll-interval must be positive (got %s)", pollInterval))
+				}
+				effectivePollInterval = pollInterval
 			}
 
 			resolvedTaskID := taskID
@@ -119,7 +135,7 @@ func newRunCmd(r *runner) *cobra.Command {
 				if err := r.deps.LaunchTUI(cmd.Context(), client, TUILaunchOptions{
 					Domain:         cfg.Domain,
 					InitialRunID:   resp.RunID,
-					PollInterval:   r.deps.PollInterval,
+					PollInterval:   effectivePollInterval,
 					RequestTimeout: cfg.Timeout,
 				}); err != nil {
 					return runtimeError(err)
@@ -128,7 +144,7 @@ func newRunCmd(r *runner) *cobra.Command {
 			}
 
 			if wait {
-				return waitForRunCompletion(cmd, r, client, cfg, resp)
+				return waitForRunCompletion(cmd, r, client, cfg, resp, effectivePollInterval)
 			}
 
 			if cfg.JSON {
@@ -149,6 +165,7 @@ func newRunCmd(r *runner) *cobra.Command {
 	f.IntVar(&maxToolTurns, "max-tool-turns", 0, "Override max tool turns (1..30) for this run only")
 	f.BoolVarP(&watch, "watch", "w", false, "Open the interactive TUI watching the enqueued run")
 	f.BoolVar(&wait, "wait", false, "Poll until run completion (exit 0 on completed, 1 on failed)")
+	f.DurationVar(&pollInterval, "poll-interval", r.deps.PollInterval, "Polling interval for --wait and --watch")
 
 	return cmd
 }
@@ -195,12 +212,42 @@ func buildTaskConfigOverride(
 	return &override, nil
 }
 
+func isPermanentWaitPollError(err error) bool {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusTooManyRequests
+	}
+	return false
+}
+
+func computeWaitRetryBackoff(base time.Duration, consecutiveErrors int) time.Duration {
+	if base <= 0 {
+		base = DefaultPollInterval
+	}
+	capDuration := maxWaitRetryBackoff
+	if base > capDuration {
+		capDuration = base
+	}
+	backoff := base
+	for i := 1; i < consecutiveErrors; i++ {
+		if backoff >= capDuration/2 {
+			return capDuration
+		}
+		backoff *= 2
+	}
+	if backoff > capDuration {
+		return capDuration
+	}
+	return backoff
+}
+
 func waitForRunCompletion(
 	cmd *cobra.Command,
 	r *runner,
 	client *api.Client,
 	cfg GlobalConfig,
 	enqueued api.EnqueueTaskResponse,
+	pollInterval time.Duration,
 ) error {
 	if !cfg.JSON {
 		fmt.Fprintf(
@@ -215,12 +262,39 @@ func waitForRunCompletion(
 
 	lastStatus := ""
 	lastStep := ""
+	consecutiveErrors := 0
 
 	for {
 		detail, err := client.GetRun(cmd.Context(), cfg.Domain, enqueued.RunID, api.GetRunOptions{IncludeSteps: false})
 		if err != nil {
-			return runtimeError(err)
+			if cmd.Context().Err() != nil || isPermanentWaitPollError(err) {
+				return runtimeError(err)
+			}
+			consecutiveErrors++
+			if consecutiveErrors > maxWaitConsecutiveTransientErrors {
+				return runtimeError(fmt.Errorf(
+					"polling run %s failed after %d consecutive transient errors: %w",
+					enqueued.RunID,
+					consecutiveErrors,
+					err,
+				))
+			}
+			backoff := computeWaitRetryBackoff(pollInterval, consecutiveErrors)
+			fmt.Fprintf(
+				cmd.ErrOrStderr(),
+				"Warning: transient error polling %s (retry %d/%d in %s): %v\n",
+				enqueued.RunID,
+				consecutiveErrors,
+				maxWaitConsecutiveTransientErrors,
+				backoff,
+				err,
+			)
+			if sleepErr := r.deps.Sleep(cmd.Context(), backoff); sleepErr != nil {
+				return runtimeError(sleepErr)
+			}
+			continue
 		}
+		consecutiveErrors = 0
 
 		curStep := derefString(detail.CurrentStep, "-")
 		if !cfg.JSON && (detail.Status != lastStatus || curStep != lastStep) {
@@ -249,7 +323,7 @@ func waitForRunCompletion(
 			return runtimeError(fmt.Errorf("run %s failed: %s", detail.RunID, derefString(detail.Error, "unknown error")))
 		}
 
-		if err := r.deps.Sleep(cmd.Context(), r.deps.PollInterval); err != nil {
+		if err := r.deps.Sleep(cmd.Context(), pollInterval); err != nil {
 			return runtimeError(err)
 		}
 	}

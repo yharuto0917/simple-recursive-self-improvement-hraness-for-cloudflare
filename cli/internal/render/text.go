@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
@@ -270,6 +271,11 @@ func parseISO8601(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// DisplayWidth returns the rendered terminal cell width of s using lipgloss.Width.
+func DisplayWidth(s string) int {
+	return lipgloss.Width(s)
+}
+
 // Truncate shortens s to at most maxRunes Unicode code points, appending "…"
 // when truncated and maxRunes >= 2.
 func Truncate(s string, maxRunes int) string {
@@ -284,6 +290,118 @@ func Truncate(s string, maxRunes int) string {
 		return string(runes[:1])
 	}
 	return string(runes[:maxRunes-1]) + "…"
+}
+
+// TruncateWidth shortens s so its rendered display width never exceeds maxCols
+// terminal cells, appending "…" (1 cell) when truncated. It preserves combining
+// marks, variation selectors, ZWJ sequences, and regional-indicator pairs.
+func TruncateWidth(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxCols {
+		return s
+	}
+	const ellipsis = "…"
+	if maxCols == 1 {
+		return ellipsis
+	}
+
+	budget := maxCols - lipgloss.Width(ellipsis)
+	var boundaries []int
+	lineWidth := 0
+	end := 0
+
+	for i := 0; i < len(s); {
+		next := nextClusterEnd(s, i)
+		cluster := s[i:next]
+		if cluster == "\n" || cluster == "\r\n" {
+			lineWidth = 0
+			end = next
+			boundaries = append(boundaries, end)
+			i = next
+			continue
+		}
+		cw := lipgloss.Width(cluster)
+		if lineWidth+cw > budget {
+			break
+		}
+		lineWidth += cw
+		end = next
+		boundaries = append(boundaries, end)
+		i = next
+	}
+
+	result := s[:end] + ellipsis
+	// Defensive guarantee against non-additive cluster width interactions.
+	for k := len(boundaries) - 1; lipgloss.Width(result) > maxCols; k-- {
+		if k <= 0 {
+			return ellipsis
+		}
+		result = s[:boundaries[k-1]] + ellipsis
+	}
+	return result
+}
+
+func nextClusterEnd(s string, start int) int {
+	if start >= len(s) {
+		return len(s)
+	}
+	r, size := utf8.DecodeRuneInString(s[start:])
+	end := start + size
+	if r == '\r' && end < len(s) && s[end] == '\n' {
+		return end + 1
+	}
+
+	// Keep regional-indicator pairs (flags like 🇯🇵) together as one cluster.
+	if isRegionalIndicator(r) && end < len(s) {
+		next, nsize := utf8.DecodeRuneInString(s[end:])
+		if isRegionalIndicator(next) {
+			end += nsize
+		}
+	}
+
+	for end < len(s) {
+		next, nsize := utf8.DecodeRuneInString(s[end:])
+		if next == 0x200D { // Zero-Width Joiner
+			end += nsize
+			if end < len(s) {
+				_, joinSize := utf8.DecodeRuneInString(s[end:])
+				end += joinSize
+			}
+			continue
+		}
+		if isClusterExtender(next) {
+			end += nsize
+			continue
+		}
+		break
+	}
+	return end
+}
+
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+func isClusterExtender(r rune) bool {
+	if unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) {
+		return true
+	}
+	switch {
+	case r >= 0xFE00 && r <= 0xFE0F: // Variation Selectors
+		return true
+	case r >= 0xE0100 && r <= 0xE01EF: // Variation Selectors Supplement
+		return true
+	case r >= 0x1F3FB && r <= 0x1F3FF: // Emoji Modifier Fitzpatrick
+		return true
+	case r >= 0xE0020 && r <= 0xE007F: // Tag characters (subdivision flags)
+		return true
+	case r == 0x20E3: // Combining Enclosing Keycap
+		return true
+	default:
+		return false
+	}
 }
 
 // SingleLine collapses newlines and repeated whitespace into single spaces.

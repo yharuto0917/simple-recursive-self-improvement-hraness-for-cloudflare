@@ -139,14 +139,15 @@ func RenderHeader(data HeaderData, width int, theme render.Theme) string {
 		width = DefaultWidth
 	}
 
-	// Line 1 right side: live/idle indicator + last updated timestamp.
+	// Line 1 right side: render spinner and LIVE label separately to avoid nested ANSI resets.
 	var statusBadge string
 	if data.IsLive {
 		spin := strings.TrimSpace(data.SpinnerView)
 		if spin == "" {
 			spin = "⠋"
 		}
-		statusBadge = theme.LiveBadge.Render(fmt.Sprintf("%s LIVE %s", spin, formatPollDuration(data.PollInterval)))
+		liveLabel := fmt.Sprintf("LIVE %s", formatPollDuration(data.PollInterval))
+		statusBadge = theme.LiveBadge.Render(spin) + " " + theme.LiveBadge.Render(liveLabel)
 	} else {
 		statusBadge = theme.IdleBadge.Render("IDLE")
 	}
@@ -220,14 +221,14 @@ func RenderFooter(data FooterData, width int, theme render.Theme) string {
 	}
 	if data.ErrorMessage != "" {
 		msg := "Error: " + render.SingleLine(data.ErrorMessage) + " (press r to retry)"
-		return theme.ToastError.Render(render.Truncate(msg, width))
+		return theme.ToastError.Render(render.TruncateWidth(msg, width))
 	}
 	if data.ToastMessage != "" {
 		msg := render.SingleLine(data.ToastMessage)
 		if data.ToastIsError {
-			return theme.ToastError.Render(render.Truncate(msg, width))
+			return theme.ToastError.Render(render.TruncateWidth(msg, width))
 		}
-		return theme.ToastSuccess.Render(render.Truncate(msg, width))
+		return theme.ToastSuccess.Render(render.TruncateWidth(msg, width))
 	}
 
 	focusHint := "list"
@@ -241,7 +242,7 @@ func RenderFooter(data FooterData, width int, theme render.Theme) string {
 	if width < 96 {
 		guide = fmt.Sprintf("Focus:%s  j/k:nav  Tab:pane  [/]:subtab  m:models  r:refresh  ?:help  q:quit", focusHint)
 	}
-	return theme.Footer.Render(render.Truncate(guide, width))
+	return theme.Footer.Render(render.TruncateWidth(guide, width))
 }
 
 // RenderPane wraps content in a bordered pane sized to outer (width, height).
@@ -267,7 +268,7 @@ func RenderMainPanes(layout Layout, listView, detailView string) string {
 	return lipgloss.JoinVertical(lipgloss.Left, listView, detailView)
 }
 
-// RenderHelpOverlay renders the centered keyboard-shortcut help modal.
+// RenderHelpOverlay renders the centered keyboard-shortcut help modal, clamped to (width, height).
 func RenderHelpOverlay(width, height int, theme render.Theme) string {
 	if width <= 0 {
 		width = DefaultWidth
@@ -276,37 +277,83 @@ func RenderHelpOverlay(width, height int, theme render.Theme) string {
 		height = DefaultHeight
 	}
 
-	row := func(k, desc string) string {
-		return fmt.Sprintf("  %s  %s", theme.KeyHint.Render(fmt.Sprintf("%-18s", k)), theme.Value.Render(desc))
+	compact := height < 24 || width < 56
+	boxWidth := minInt(72, maxInt(20, width-2))
+	boxStyle := theme.ModalBox
+	if compact {
+		boxStyle = boxStyle.Padding(0, 1)
+	}
+	innerW := maxInt(1, boxWidth-boxStyle.GetHorizontalFrameSize())
+	maxInnerH := maxInt(1, height-boxStyle.GetVerticalFrameSize())
+
+	var lines []string
+	if compact {
+		add := func(s string) {
+			lines = append(lines, render.TruncateWidth(s, innerW))
+		}
+		lines = append(lines, theme.ModalTitle.Render(render.TruncateWidth("Keybindings", innerW)))
+		add("1/2/3: Tabs  Tab: Focus  Enter: Open")
+		add("j/k,↑/↓: Nav/Scroll  [/],h/l: Subtab")
+		add("PgUp/Dn, ^u/^d: Page/Half-page scroll")
+		add("m: Models  r: Refresh  ?: Help  q: Quit")
+		add("Modal: Tab/S-Tab Enter ^R:Reset Esc")
+		lines = append(lines, theme.Muted.Render(render.TruncateWidth("Press ? or Esc to close", innerW)))
+	} else {
+		row := func(k, desc string) string {
+			keyPart := theme.KeyHint.Render(fmt.Sprintf("%-18s", k))
+			descBudget := maxInt(8, innerW-22)
+			return fmt.Sprintf("  %s  %s", keyPart, theme.Value.Render(render.TruncateWidth(desc, descBudget)))
+		}
+		lines = []string{
+			theme.ModalTitle.Render(render.TruncateWidth("Harness² TUI Keybindings", innerW)),
+			"",
+			theme.SectionTitle.Render("Navigation"),
+			row("1 / 2 / 3", "Switch tabs (Runs / Harness / Library)"),
+			row("j / k, ↑ / ↓", "Move selection (list) or scroll line (detail)"),
+			row("Tab", "Toggle focus between list and detail pane"),
+			row("Enter", "Reload selected run detail & focus detail pane"),
+			"",
+			theme.SectionTitle.Render("Detail Viewport & Subtabs"),
+			row("[ / ], h / l", "Switch previous / next detail subtab"),
+			row("PgUp / PgDn", "Scroll detail viewport up / down one page"),
+			row("Ctrl+u / Ctrl+d", "Scroll detail viewport up / down half page"),
+			"",
+			theme.SectionTitle.Render("Actions & Config Modal"),
+			row("m", "Open Models & Max Tool Turns config modal"),
+			row("r", "Manual refresh (runs, detail, harness, library, config)"),
+			row("?", "Toggle this help overlay"),
+			row("Esc", "Close help overlay or config modal"),
+			row("q / Ctrl+c", "Quit dashboard"),
+			"",
+			theme.Muted.Render(render.TruncateWidth("Press ? or Esc to close", innerW)),
+		}
 	}
 
-	lines := []string{
-		theme.ModalTitle.Render("Harness² TUI Keybindings"),
-		"",
-		theme.SectionTitle.Render("Navigation"),
-		row("1 / 2 / 3", "Switch tabs (Runs / Harness / Library)"),
-		row("j / k, ↑ / ↓", "Move selection (list) or scroll line (detail)"),
-		row("Tab", "Toggle focus between list and detail pane"),
-		row("Enter", "Reload selected run detail & focus detail pane"),
-		"",
-		theme.SectionTitle.Render("Detail Viewport & Subtabs"),
-		row("[ / ], h / l", "Switch previous / next detail subtab"),
-		row("PgUp / PgDn", "Scroll detail viewport up / down one page"),
-		row("Ctrl+u / Ctrl+d", "Scroll detail viewport up / down half page"),
-		"",
-		theme.SectionTitle.Render("Actions & Config Modal"),
-		row("m", "Open Models & Max Tool Turns config modal"),
-		row("r", "Manual refresh (runs, detail, harness, library, config)"),
-		row("?", "Toggle this help overlay"),
-		row("Esc", "Close help overlay or config modal"),
-		row("q / Ctrl+c", "Quit dashboard"),
-		"",
-		theme.Muted.Render("Press ? or Esc to close"),
+	if len(lines) > maxInnerH {
+		lines = lines[:maxInnerH]
 	}
 
-	boxWidth := minInt(72, maxInt(36, width-6))
-	box := theme.ModalBox.Width(boxWidth).Render(strings.Join(lines, "\n"))
+	box := boxStyle.Width(boxWidth).MaxHeight(height).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+}
+
+// fitDetailHeaderAndViewport ensures topHeader fits inside innerH leaving room for a divider
+// and at least 1 viewport row so RenderPane never clips bottom borders.
+func fitDetailHeaderAndViewport(topHeader string, innerH int) (string, int) {
+	if innerH <= 2 {
+		lines := strings.Split(topHeader, "\n")
+		if len(lines) > 1 {
+			lines = lines[:1]
+		}
+		return strings.Join(lines, "\n"), 1
+	}
+	lines := strings.Split(topHeader, "\n")
+	maxHeaderLines := maxInt(1, innerH-2)
+	if len(lines) > maxHeaderLines {
+		lines = lines[:maxHeaderLines]
+	}
+	vpHeight := maxInt(1, innerH-len(lines)-1)
+	return strings.Join(lines, "\n"), vpHeight
 }
 
 func formatPollDuration(d time.Duration) string {
@@ -326,8 +373,8 @@ func formatHeaderConfig(cfg api.RunConfig, hasConfig bool, width int) string {
 	solver := cfg.SolverModel
 	improver := cfg.ImproverModel
 	if width < 115 {
-		solver = render.Truncate(solver, 18)
-		improver = render.Truncate(improver, 18)
+		solver = render.TruncateWidth(solver, 18)
+		improver = render.TruncateWidth(improver, 18)
 	}
 	return fmt.Sprintf("S:%s I:%s T:%d", solver, improver, cfg.MaxToolTurns)
 }
@@ -346,8 +393,8 @@ func formatHeaderConfigCompact(cfg api.RunConfig, hasConfig bool, budget int) st
 	maxModel := availModels / 2
 	return fmt.Sprintf(
 		"S:%s I:%s%s",
-		render.Truncate(cfg.SolverModel, maxModel),
-		render.Truncate(cfg.ImproverModel, maxModel),
+		render.TruncateWidth(cfg.SolverModel, maxModel),
+		render.TruncateWidth(cfg.ImproverModel, maxModel),
 		turnsSuffix,
 	)
 }
