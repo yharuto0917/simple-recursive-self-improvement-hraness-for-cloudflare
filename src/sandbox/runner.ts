@@ -19,13 +19,18 @@ const MAX_RAW_STDOUT_OVERHEAD_CHARS = 1_024;
 const SANDBOX_WORKSPACE_ROOT = "/workspace/exec";
 const SANDBOX_IMAGE_KEY = "sandbox";
 
-export const SANDBOX_EXEC_ARGV: readonly string[] = Object.freeze([
-  "node",
-  "--disallow-code-generation-from-strings",
-  "runner.mjs",
-]);
+export function buildSandboxExecArgv(workDir: string): readonly string[] {
+  return Object.freeze([
+    "node",
+    "--disallow-code-generation-from-strings",
+    "--permission",
+    `--allow-fs-read=${workDir}`,
+    `--allow-fs-write=${workDir}/payload.json`,
+    "runner.mjs",
+  ]);
+}
 
-export const SANDBOX_RUNNER_SCRIPT = `import { readFileSync } from "node:fs";
+export const SANDBOX_RUNNER_SCRIPT = `import { readFileSync, unlinkSync } from "node:fs";
 import { format } from "node:util";
 
 const writeStderr = (...args) => {
@@ -56,7 +61,9 @@ const toErrorMessage = (error) => {
 };
 
 try {
-  const rawPayload = readFileSync(new URL("./payload.json", import.meta.url), "utf8");
+  const payloadUrl = new URL("./payload.json", import.meta.url);
+  const rawPayload = readFileSync(payloadUrl, "utf8");
+  unlinkSync(payloadUrl);
   const payload = JSON.parse(rawPayload);
   const mod = await import("./tool.mjs");
   if (typeof mod.run !== "function") {
@@ -336,7 +343,7 @@ export async function executeCustomToolInContainer(
 
     let execOutput: SandboxExecOutputLike;
     try {
-      const execPromise = container.exec([...SANDBOX_EXEC_ARGV], {
+      const execPromise = container.exec([...buildSandboxExecArgv(workDir)], {
         cwd: workDir,
         env: { NODE_ENV: "sandbox" },
         signal: controller.signal,
@@ -388,6 +395,22 @@ export async function executeCustomToolInContainer(
             error: formatSandboxError(cleanupError, isFileError, isProtocolError),
           }),
         );
+        if (typeof container.destroy === "function") {
+          try {
+            await container.destroy(cleanupError);
+          } catch (destroyError: unknown) {
+            warn(
+              JSON.stringify({
+                level: "warn",
+                component: "ToolSandbox",
+                event: "container_destroy_failed",
+                toolName: input.name,
+                workDir,
+                error: formatSandboxError(destroyError, isFileError, isProtocolError),
+              }),
+            );
+          }
+        }
       }
     }
   }

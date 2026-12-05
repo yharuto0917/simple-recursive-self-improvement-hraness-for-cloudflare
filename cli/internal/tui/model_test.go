@@ -685,8 +685,8 @@ func TestModelPollingReqSeqAndTerminalAutoRefresh(t *testing.T) {
 	if client.listLibraryCalls != libraryBefore+1 {
 		t.Fatalf("expected exactly 1 auto-refresh ListLibrary call on completion, got delta=%d", client.listLibraryCalls-libraryBefore)
 	}
-	if client.listToolCandidatesCalls != toolsBefore+1 {
-		t.Fatalf("expected exactly 1 auto-refresh ListToolCandidates call on completion, got delta=%d", client.listToolCandidatesCalls-toolsBefore)
+	if client.listToolCandidatesCalls != toolsBefore {
+		t.Fatalf("expected 0 ListToolCandidates calls on terminal refresh while not viewing Harness -> Tools, got delta=%d", client.listToolCandidatesCalls-toolsBefore)
 	}
 	if m.harnessTab.ActiveVersion() != 2 || m.libraryTab.Count() != 1 {
 		t.Fatalf("expected auto-refreshed harness v2 and library count 1, got v%d / %d", m.harnessTab.ActiveVersion(), m.libraryTab.Count())
@@ -901,8 +901,8 @@ func TestModelInitInitialRunIDAndViewportScrolling(t *testing.T) {
 	if m.runsTab.SelectedRunID() != run2ID {
 		t.Fatalf("expected InitialRunID %s selected after Init, got %s", run2ID, m.runsTab.SelectedRunID())
 	}
-	if client.listRunsCalls != 1 || client.getRunCalls != 1 || client.getHarnessCalls != 1 || client.listToolCandidatesCalls != 1 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
-		t.Fatalf("unexpected Init API calls: runs=%d detail=%d harness=%d tools=%d lib=%d cfg=%d",
+	if client.listRunsCalls != 1 || client.getRunCalls != 1 || client.getHarnessCalls != 1 || client.listToolCandidatesCalls != 0 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
+		t.Fatalf("unexpected Init API calls (tools must be lazy): runs=%d detail=%d harness=%d tools=%d lib=%d cfg=%d",
 			client.listRunsCalls, client.getRunCalls, client.getHarnessCalls, client.listToolCandidatesCalls, client.listLibraryCalls, client.getConfigCalls)
 	}
 	if len(client.getHarnessOpts) == 0 || !client.getHarnessOpts[0].IncludeHarness {
@@ -1135,12 +1135,40 @@ func TestModelToolsSubTabNavigationReqSeqAndErrorIsolation(t *testing.T) {
 	for _, msg := range collectCmdMsgs(m.Init()) {
 		m, _ = updateModel(t, m, msg)
 	}
+	// Init must NOT eagerly call ListToolCandidates.
+	if client.listToolCandidatesCalls != 0 {
+		t.Fatalf("expected 0 ListToolCandidates calls after Init, got %d", client.listToolCandidatesCalls)
+	}
 
-	// Switch to [2] Harness and cycle '[' once (wraps Diff -> Tools!)
-	m, _ = updateModel(t, m, keyChar('2'))
-	m, _ = updateModel(t, m, keyChar('['))
+	// Switch to [2] Harness (starts on Diff subtab) -> still 0 ListToolCandidates calls.
+	m, cmd := updateModel(t, m, keyChar('2'))
+	for _, msg := range collectCmdMsgs(cmd) {
+		m, _ = updateModel(t, m, msg)
+	}
+	if client.listToolCandidatesCalls != 0 {
+		t.Fatalf("expected 0 ListToolCandidates calls on Harness Diff subtab, got %d", client.listToolCandidatesCalls)
+	}
+
+	// Cycle '[' once (wraps Diff -> Tools!) -> triggers lazy ListToolCandidates fetch.
+	m, cmd = updateModel(t, m, keyChar('['))
 	if m.harnessTab.SubTab() != HarnessSubTools {
 		t.Fatalf("expected HarnessSubTools after '[' from Diff, got %v", m.harnessTab.SubTab())
+	}
+	for _, msg := range collectCmdMsgs(cmd) {
+		m, _ = updateModel(t, m, msg)
+	}
+	if client.listToolCandidatesCalls != 1 {
+		t.Fatalf("expected 1 lazy ListToolCandidates call upon entering Tools subtab, got %d", client.listToolCandidatesCalls)
+	}
+
+	// Switching away and back while already loaded does not trigger duplicate fetch.
+	m, cmd = updateModel(t, m, keyChar(']'))
+	if cmd != nil {
+		t.Fatalf("expected no cmd leaving Tools subtab")
+	}
+	m, cmd = updateModel(t, m, keyChar('['))
+	if cmd != nil || client.listToolCandidatesCalls != 1 {
+		t.Fatalf("expected no duplicate ListToolCandidates call when returning to loaded Tools subtab")
 	}
 
 	view := stripANSI(m.View().Content)
@@ -1161,9 +1189,12 @@ func TestModelToolsSubTabNavigationReqSeqAndErrorIsolation(t *testing.T) {
 		}
 	}
 
-	// Stale toolsSeq response is discarded; tools error is isolated in errKeyTools
+	// Manual refresh 'r' while viewing Tools triggers fetch & increments toolsSeq; stale seq is dropped.
 	staleSeq := m.toolsSeq
-	m, _ = updateModel(t, m, keyChar('r')) // increments m.toolsSeq
+	m, refreshCmd := updateModel(t, m, keyChar('r'))
+	if m.toolsSeq != staleSeq+1 {
+		t.Fatalf("expected 'r' while viewing Tools to increment toolsSeq")
+	}
 	m, _ = updateModel(t, m, toolCandidatesLoadedMsg{
 		seq: staleSeq,
 		err: errors.New("SHOULD_BE_DROPPED"),
@@ -1177,5 +1208,35 @@ func TestModelToolsSubTabNavigationReqSeqAndErrorIsolation(t *testing.T) {
 	})
 	if m.errs[errKeyTools] != "candidates endpoint error" {
 		t.Fatalf("expected errKeyTools recorded, got %+v", m.errs)
+	}
+	// Drain refreshCmd to confirm ListToolCandidates was included when on Tools.
+	for _, msg := range collectCmdMsgs(refreshCmd) {
+		if _, isToast := msg.(toastClearMsg); isToast {
+			continue
+		}
+		m, _ = updateModel(t, m, msg)
+	}
+	if client.listToolCandidatesCalls != 2 {
+		t.Fatalf("expected manual refresh on Tools to call ListToolCandidates (total 2), got %d", client.listToolCandidatesCalls)
+	}
+
+	// Switch to TabRuns ('1'), press 'r' (marks tools stale without fetching), then press '2' -> lazy refetch!
+	m, _ = updateModel(t, m, keyChar('1'))
+	m, runsRefreshCmd := updateModel(t, m, keyChar('r'))
+	for _, msg := range collectCmdMsgs(runsRefreshCmd) {
+		if _, isToast := msg.(toastClearMsg); isToast {
+			continue
+		}
+		m, _ = updateModel(t, m, msg)
+	}
+	if client.listToolCandidatesCalls != 2 {
+		t.Fatalf("expected 'r' on TabRuns NOT to fetch ListToolCandidates, got %d", client.listToolCandidatesCalls)
+	}
+	m, tab2Cmd := updateModel(t, m, keyChar('2'))
+	for _, msg := range collectCmdMsgs(tab2Cmd) {
+		m, _ = updateModel(t, m, msg)
+	}
+	if client.listToolCandidatesCalls != 3 {
+		t.Fatalf("expected returning via '2' to stale Tools subtab to lazy-fetch ListToolCandidates (total 3), got %d", client.listToolCandidatesCalls)
 	}
 }

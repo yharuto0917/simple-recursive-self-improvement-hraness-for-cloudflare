@@ -128,9 +128,9 @@ func NewModel(client Client, opts Options) Model {
 		errs:                make(map[string]string),
 		toastDuration:       DefaultToastDuration,
 		// Pre-allocate initial request sequence numbers here because Init has a value receiver.
+		// toolsSeq starts at 0 because tool candidates are fetched lazily when viewing Harness -> Tools.
 		runsSeq:    1,
 		harnessSeq: 1,
-		toolsSeq:   1,
 		librarySeq: 1,
 		configSeq:  1,
 	}
@@ -192,7 +192,6 @@ func (m Model) Init() tea.Cmd {
 		tea.RequestBackgroundColor,
 		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
 		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
-		fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
 	}
@@ -399,6 +398,18 @@ func (m *Model) requestRunDetail(runID string) tea.Cmd {
 	return fetchRunDetailCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, runID, m.runDetailSeq, m.now)
 }
 
+func (m Model) isViewingHarnessTools() bool {
+	return m.activeTab == TabHarness && m.harnessTab.SubTab() == HarnessSubTools
+}
+
+func (m *Model) requestToolCandidates() tea.Cmd {
+	if m.client == nil {
+		return nil
+	}
+	m.toolsSeq++
+	return fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now)
+}
+
 func (m Model) quitCmd() tea.Cmd {
 	if m.cancel != nil {
 		m.cancel()
@@ -468,14 +479,17 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 		m.spinnerActive = false
 		if m.client != nil {
 			m.harnessSeq++
-			m.toolsSeq++
 			m.librarySeq++
 			cmds = append(
 				cmds,
 				fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
-				fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 				fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 			)
+			if m.isViewingHarnessTools() {
+				cmds = append(cmds, m.requestToolCandidates())
+			} else {
+				m.harnessTab.MarkToolCandidatesStale()
+			}
 		}
 	} else if nowActive {
 		if !m.pollScheduled {
@@ -660,6 +674,9 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "2":
 		m.activeTab = TabHarness
 		m.focus = FocusList
+		if m.isViewingHarnessTools() && !m.harnessTab.CandidatesLoaded() {
+			return m, m.requestToolCandidates()
+		}
 		return m, nil
 
 	case "3":
@@ -685,12 +702,10 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.triggerManualRefresh()
 
 	case "[", "h":
-		m.switchSubTab(-1)
-		return m, nil
+		return m, m.switchSubTab(-1)
 
 	case "]", "l":
-		m.switchSubTab(1)
-		return m, nil
+		return m, m.switchSubTab(1)
 
 	case "j", "down":
 		return m.handleVerticalNav(1)
@@ -728,16 +743,19 @@ func (m Model) triggerManualRefresh() (tea.Model, tea.Cmd) {
 	m.clearAllErrors()
 	m.runsSeq++
 	m.harnessSeq++
-	m.toolsSeq++
 	m.librarySeq++
 	m.configSeq++
 
 	cmds := []tea.Cmd{
 		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
 		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
-		fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
+	}
+	if m.isViewingHarnessTools() {
+		cmds = append(cmds, m.requestToolCandidates())
+	} else {
+		m.harnessTab.MarkToolCandidatesStale()
 	}
 	if selID := m.runsTab.SelectedRunID(); selID != "" {
 		cmds = append(cmds, m.requestRunDetail(selID))
@@ -760,7 +778,7 @@ func minDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
-func (m *Model) switchSubTab(delta int) {
+func (m *Model) switchSubTab(delta int) tea.Cmd {
 	switch m.activeTab {
 	case TabRuns:
 		if delta < 0 {
@@ -774,7 +792,11 @@ func (m *Model) switchSubTab(delta int) {
 		} else {
 			m.harnessTab.NextSubTab()
 		}
+		if m.isViewingHarnessTools() && !m.harnessTab.CandidatesLoaded() {
+			return m.requestToolCandidates()
+		}
 	}
+	return nil
 }
 
 func (m Model) handleVerticalNav(delta int) (tea.Model, tea.Cmd) {

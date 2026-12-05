@@ -1,10 +1,10 @@
 export {
+  buildSandboxExecArgv,
   clampSandboxTimeoutMs,
   createToolSandboxRunner,
   decodeToolSandboxRpcResult,
   executeCustomToolInContainer,
   formatSandboxError,
-  SANDBOX_EXEC_ARGV,
   SANDBOX_RUNNER_SCRIPT,
 } from "./runner";
 export { ToolSandbox, type ToolSandboxFilesFactory } from "./tool-sandbox";

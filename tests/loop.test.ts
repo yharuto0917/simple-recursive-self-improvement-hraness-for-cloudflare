@@ -9359,4 +9359,83 @@ describe("19. Custom tools (run_custom_tool), static priority, prefix immutabili
     expect(resps[2]?.response?.output).toMatchObject({ durationMs: 0 });
     expect(result.customToolInvocations?.map((i) => i.durationMs)).toEqual([0, 0]);
   });
+
+  it("freezes ctx and ctx.inputs passed to static tools and normalizes undefined/NaN outputs consistently", async () => {
+    let ctxWasFrozen = false;
+    let inputsWereFrozen = false;
+    const staticTools: Readonly<Record<string, StaticCustomTool>> = Object.freeze({
+      inspect_ctx: {
+        name: "inspect_ctx",
+        description: "Inspect frozen ctx and test JSON normalization.",
+        argsSchema: "{}",
+        run(args, ctx) {
+          ctxWasFrozen = Object.isFrozen(ctx);
+          inputsWereFrozen = Object.isFrozen(ctx.inputs);
+          const rec = isPlainObject(args) ? args : {};
+          if (rec.mutateInputs === true) {
+            (ctx.inputs as Record<string, string>)["a.txt"] = "tampered";
+          }
+          if (rec.returnUndefined === true) {
+            return undefined;
+          }
+          return { ok: true, missing: undefined, nanVal: Number.NaN };
+        },
+      },
+    });
+
+    const harness = makeHarness({
+      system: `${createInitialHarness().system}\n- \`inspect_ctx\``,
+    });
+
+    const { llm, recorded } = createScriptedLlmClient([
+      {
+        functionCalls: [
+          {
+            id: "f1",
+            name: "run_custom_tool",
+            args: { name: "inspect_ctx", argsJson: '{"mutateInputs":true}' },
+          },
+          {
+            id: "f2",
+            name: "run_custom_tool",
+            args: { name: "inspect_ctx", argsJson: '{"returnUndefined":true}' },
+          },
+          { id: "f3", name: "run_custom_tool", args: { name: "inspect_ctx" } },
+        ],
+      },
+      {
+        functionCalls: [
+          { id: "f4", name: "submit_deliverable", args: { summary: "Frozen ctx verified." } },
+        ],
+      },
+    ]);
+
+    const result = await runRollout({
+      llm,
+      harness,
+      task: "Verify static tool ctx immutability.",
+      inputs: { "a.txt": "original" },
+      model: DEFAULT_MODEL,
+      staticTools,
+    });
+
+    expect(result.status).toBe("submitted");
+    expect(ctxWasFrozen).toBe(true);
+    expect(inputsWereFrozen).toBe(true);
+
+    const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
+    const resps = extractFunctionResponses(turn2Contents[turn2Contents.length - 1]);
+    // Mutating frozen ctx.inputs throws TypeError -> caught as tool error
+    expect(String(resps[0]?.response?.error)).toContain('Static custom tool "inspect_ctx" failed');
+    // undefined -> null and NaN -> null (stripped undefined object keys)
+    expect(resps[1]?.response?.output).toMatchObject({ source: "static", result: null });
+    expect(resps[2]?.response?.output).toMatchObject({
+      source: "static",
+      result: { ok: true, nanVal: null },
+    });
+    const thirdOutput = resps[2]?.response?.output;
+    const thirdResult = isPlainObject(thirdOutput) ? thirdOutput.result : undefined;
+    expect(isPlainObject(thirdResult)).toBe(true);
+    expect(isPlainObject(thirdResult) && Object.hasOwn(thirdResult, "missing")).toBe(false);
+  });
 });

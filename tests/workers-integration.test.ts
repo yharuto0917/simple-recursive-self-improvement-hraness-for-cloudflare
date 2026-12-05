@@ -2600,10 +2600,10 @@ describe("10. Custom tool invocations, graduation candidates, and mark-graduated
     expect(candidate?.name).toBe("csv_sum");
     expect(candidate?.codeHash).toBe(csvSumHash);
     expect(candidate?.stats).toEqual({
-      totalCalls: 50,
-      successCalls: 47,
+      totalCalls: 55,
+      successCalls: 52,
       failureCalls: 3,
-      avgDurationMs: 11,
+      avgDurationMs: 10.91,
       helpedRuns: 1,
     });
     // Up to 5 valid JSON samples ordered newest first, skipping the invalid JSON output row
@@ -2621,16 +2621,24 @@ describe("10. Custom tool invocations, graduation candidates, and mark-graduated
       });
     }
 
-    // maxFailureRate=0 excludes csv_sum (failure rate 3/50 = 0.06 > 0)
+    // maxFailureRate=0 excludes csv_sum (failure rate 3/55 > 0)
     const zeroFailureRes = await fetchJson<GetToolCandidatesResponse>(
       `/domains/${domain}/tools/candidates?maxFailureRate=0`,
     );
     expect(zeroFailureRes.res.status).toBe(200);
     expect(zeroFailureRes.body.candidates).toEqual([]);
 
-    // minSuccesses=48 excludes csv_sum (successCalls = 47)
+    // minSuccesses=52 (> 50 invocation retention) still includes csv_sum via custom_tool_stats
+    const aboveRetentionMinRes = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates?minSuccesses=52`,
+    );
+    expect(aboveRetentionMinRes.res.status).toBe(200);
+    expect(aboveRetentionMinRes.body.candidates).toHaveLength(1);
+    expect(aboveRetentionMinRes.body.candidates[0]?.name).toBe("csv_sum");
+
+    // minSuccesses=53 excludes csv_sum (lifetime successCalls = 52)
     const highMinRes = await fetchJson<GetToolCandidatesResponse>(
-      `/domains/${domain}/tools/candidates?minSuccesses=48`,
+      `/domains/${domain}/tools/candidates?minSuccesses=53`,
     );
     expect(highMinRes.res.status).toBe(200);
     expect(highMinRes.body.candidates).toEqual([]);
@@ -2796,5 +2804,422 @@ describe("10. Custom tool invocations, graduation candidates, and mark-graduated
     );
     expect(secondRemove.res.status).toBe(404);
     expect(secondRemove.body.error.code).toBe("TOOL_NOT_FOUND");
+
+    // Verify stale invocation & stats rows were cleaned up upon removal
+    const stub = getDomainStub(domain);
+    const leftoverCounts = await runInDurableObject(stub, (_instance, state) => {
+      const invRows = state.storage.sql
+        .exec("SELECT COUNT(*) AS count FROM custom_tool_invocations")
+        .toArray();
+      const statRows = state.storage.sql
+        .exec("SELECT COUNT(*) AS count FROM custom_tool_stats")
+        .toArray();
+      return {
+        invocations: Number(invRows[0]?.count ?? 0),
+        stats: Number(statRows[0]?.count ?? 0),
+      };
+    });
+    expect(leftoverCounts).toEqual({ invocations: 0, stats: 0 });
+  });
+
+  it("supports minSuccesses=75 via custom_tool_stats, prunes old codeHash rows on tool update, and survives corrupted reflection_json", async () => {
+    const domain = uniqueDomain("tools-lifetime-stats");
+    installKeepBaseGeminiMock();
+    const seedRes = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    const v1Harness = seedRes.body.current.harness;
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await installBypassedWorkflowMock(introspector, v1Harness);
+
+    const calcV1Code = "export function run(args) { return { sum: Number(args.a) + 1 }; }";
+    const calcV1Hash = computeSha256Hex(calcV1Code);
+    const v2Harness = makeHarnessWithCustomTools(v1Harness, {
+      calc_v: {
+        description: "Increment a number.",
+        argsSchema: '{"a": "number"}',
+        code: calcV1Code,
+      },
+    });
+    const v2Diff = diffHarnesses(v1Harness, v2Harness);
+
+    const agent = await getAgentByName(env.DOMAIN_HARNESS_AGENT, domain);
+    const stub = getDomainStub(domain);
+    const usage = makeTokenUsageSummary({
+      promptTokens: 100,
+      cachedContentTokens: 0,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      llmCalls: 1,
+      cacheHitCalls: 0,
+    });
+
+    // Run 1: adopt calc_v v1 with 40 successes
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "stats-run-1",
+      prompt: "Run 1 with 40 calls",
+      files: {},
+    });
+    expect(post1.res.status).toBe(202);
+    const instances1 = await introspector.get();
+    await instances1[instances1.length - 1]?.waitForStatus("complete");
+
+    await agent.saveRunStep(
+      post1.body.runId,
+      "final-rollout",
+      makeRolloutResult(
+        "Run 1",
+        usage,
+        { "out.md": "ok" },
+        Array.from({ length: 40 }, (_, i) => ({
+          toolName: "calc_v",
+          codeHash: calcV1Hash,
+          argsJson: JSON.stringify({ a: i }),
+          ok: true,
+          outputJson: JSON.stringify({ sum: i + 1 }),
+          durationMs: 10,
+        })),
+      ),
+    );
+    await agent.commitRunResult(post1.body.runId, {
+      decision: "adopt",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "final-rollout",
+      candidateHarness: v2Harness,
+      diff: v2Diff,
+      reflection: {
+        adoptCandidate: true,
+        adoptReasoning: "calc_v helped.",
+        attributions: [{ changeId: "tool:calc_v", verdict: "helped", observation: "Accurate." }],
+        libraryAction: "NO_ENTRY",
+        libraryEntry: null,
+      },
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    // Run 2: keep_base with 35 more successes -> 75 lifetime successes, 50 retained invocations
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "stats-run-2",
+      prompt: "Run 2 with 35 more calls",
+      files: {},
+    });
+    expect(post2.res.status).toBe(202);
+    const instances2 = await introspector.get();
+    await instances2[instances2.length - 1]?.waitForStatus("complete");
+
+    await agent.saveRunStep(
+      post2.body.runId,
+      "base-rollout",
+      makeRolloutResult(
+        "Run 2",
+        usage,
+        { "out.md": "ok" },
+        Array.from({ length: 35 }, (_, i) => ({
+          toolName: "calc_v",
+          codeHash: calcV1Hash,
+          argsJson: JSON.stringify({ a: 40 + i }),
+          ok: true,
+          outputJson: JSON.stringify({ sum: 41 + i }),
+          durationMs: 20,
+        })),
+      ),
+    );
+    await agent.commitRunResult(post2.body.runId, {
+      decision: "keep_base",
+      composeDecision: "KEEP_BASE",
+      deliverableStepName: "base-rollout",
+      candidateHarness: null,
+      diff: null,
+      reflection: null,
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    // Inject a corrupted reflection_json row containing "tool:" into Run 2 to verify resilience
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE runs SET reflection_json = ? WHERE run_id = ?",
+        '{"corrupted_tool:calc_v":',
+        post2.body.runId,
+      );
+    });
+
+    const retainedCount = await runInDurableObject(stub, (_instance, state) => {
+      const rows = state.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS count FROM custom_tool_invocations WHERE tool_name = ? AND code_hash = ?",
+          "calc_v",
+          calcV1Hash,
+        )
+        .toArray();
+      return Number(rows[0]?.count ?? 0);
+    });
+    expect(retainedCount).toBe(50);
+
+    const cand75 = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates?minSuccesses=75`,
+    );
+    expect(cand75.res.status).toBe(200);
+    expect(cand75.body.candidates).toHaveLength(1);
+    expect(cand75.body.candidates[0]?.stats).toEqual({
+      totalCalls: 75,
+      successCalls: 75,
+      failureCalls: 0,
+      avgDurationMs: 14.67,
+      helpedRuns: 1,
+    });
+
+    // Run 3: adopt v3 updating calc_v code -> stale calcV1Hash rows must be pruned from both tables
+    const calcV2Code = "export function run(args) { return { sum: Number(args.a) + 2 }; }";
+    const calcV2Hash = computeSha256Hex(calcV2Code);
+    const v3Harness = makeHarnessWithCustomTools(v1Harness, {
+      calc_v: {
+        description: "Add two to a number.",
+        argsSchema: '{"a": "number"}',
+        code: calcV2Code,
+      },
+    });
+    const v3Diff = diffHarnesses(v2Harness, v3Harness);
+
+    const post3 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "stats-run-3",
+      prompt: "Upgrade calc_v to v2",
+      files: {},
+    });
+    expect(post3.res.status).toBe(202);
+    const instances3 = await introspector.get();
+    await instances3[instances3.length - 1]?.waitForStatus("complete");
+
+    await agent.saveRunStep(
+      post3.body.runId,
+      "final-rollout",
+      makeRolloutResult("Run 3", usage, { "out.md": "ok" }, [
+        {
+          toolName: "calc_v",
+          codeHash: calcV2Hash,
+          argsJson: JSON.stringify({ a: 5 }),
+          ok: true,
+          outputJson: JSON.stringify({ sum: 7 }),
+          durationMs: 8,
+        },
+      ]),
+    );
+    await agent.commitRunResult(post3.body.runId, {
+      decision: "adopt",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "final-rollout",
+      candidateHarness: v3Harness,
+      diff: v3Diff,
+      reflection: {
+        adoptCandidate: true,
+        adoptReasoning: "Updated calc_v.",
+        attributions: [{ changeId: "tool:calc_v", verdict: "helped", observation: "Better." }],
+        libraryAction: "NO_ENTRY",
+        libraryEntry: null,
+      },
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    const postUpdateCounts = await runInDurableObject(stub, (_instance, state) => {
+      const oldInv = state.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS count FROM custom_tool_invocations WHERE code_hash = ?",
+          calcV1Hash,
+        )
+        .toArray();
+      const oldStats = state.storage.sql
+        .exec("SELECT COUNT(*) AS count FROM custom_tool_stats WHERE code_hash = ?", calcV1Hash)
+        .toArray();
+      const newInv = state.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS count FROM custom_tool_invocations WHERE code_hash = ?",
+          calcV2Hash,
+        )
+        .toArray();
+      const newStats = state.storage.sql
+        .exec("SELECT COUNT(*) AS count FROM custom_tool_stats WHERE code_hash = ?", calcV2Hash)
+        .toArray();
+      return {
+        oldInv: Number(oldInv[0]?.count ?? 0),
+        oldStats: Number(oldStats[0]?.count ?? 0),
+        newInv: Number(newInv[0]?.count ?? 0),
+        newStats: Number(newStats[0]?.count ?? 0),
+      };
+    });
+    expect(postUpdateCounts).toEqual({ oldInv: 0, oldStats: 0, newInv: 1, newStats: 1 });
+  });
+
+  it("omits candidate samples containing sensitive secret patterns in argsJson, outputJson, or run inputs", async () => {
+    const domain = uniqueDomain("tools-sensitive-samples");
+    installKeepBaseGeminiMock();
+    const seedRes = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    const v1Harness = seedRes.body.current.harness;
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await installBypassedWorkflowMock(introspector, v1Harness);
+
+    const toolCode = "export function run(args) { return { text: String(args.text ?? '') }; }";
+    const toolHash = computeSha256Hex(toolCode);
+    const v2Harness = makeHarnessWithCustomTools(v1Harness, {
+      echo_safe: {
+        description: "Echo input text.",
+        argsSchema: '{"text": "string"}',
+        code: toolCode,
+      },
+    });
+    const v2Diff = diffHarnesses(v1Harness, v2Harness);
+
+    const agent = await getAgentByName(env.DOMAIN_HARNESS_AGENT, domain);
+    const usage = makeTokenUsageSummary({
+      promptTokens: 100,
+      cachedContentTokens: 0,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      llmCalls: 1,
+      cacheHitCalls: 0,
+    });
+
+    // Run 1: clean run files, mix of clean + secret-bearing argsJson/outputJson invocations
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "secret-run-1",
+      prompt: "Mixed secret and clean samples",
+      files: { "notes.txt": "public non-secret context" },
+    });
+    expect(post1.res.status).toBe(202);
+    const instances1 = await introspector.get();
+    await instances1[instances1.length - 1]?.waitForStatus("complete");
+
+    const fakeOpenAiKey = ["sk", "-", "1234567890abcdef1234567890"].join("");
+    const fakeGoogleKey = ["AIza", "SyD1234567890", "abcdef1234567890abcde1"].join("");
+    const fakeGithubClassic = ["ghp", "_", "1234567890abcdef1234567890abcdef1234"].join("");
+    const fakeGithubFine = ["github", "_pat_", "11ABCDEF0123456789_secret"].join("");
+    const fakeBearer = ["Bearer", " ", "eyJhbGciOiJIUzI1NiIs", "InR5cCI6IkpXVCJ9"].join("");
+    const fakePem = ["-----BEGIN RSA ", "PRIVATE KEY-----\nMIIE..."].join("");
+    const fakeEnvKey = ["OPENAI_API_KEY=sk", "-", "abcdef1234567890abcdef123456"].join("");
+
+    const run1Invocations: CustomToolInvocationRecord[] = [
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: "clean-sample-1" }),
+        ok: true,
+        outputJson: JSON.stringify({ text: "clean-sample-1" }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: fakeOpenAiKey }),
+        ok: true,
+        outputJson: JSON.stringify({ text: "ok" }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: "ok" }),
+        ok: true,
+        outputJson: JSON.stringify({ text: fakeGoogleKey }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: "ok" }),
+        ok: true,
+        outputJson: JSON.stringify({ text: fakeGithubClassic }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: "ok" }),
+        ok: true,
+        outputJson: JSON.stringify({ text: fakeGithubFine }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: "ok" }),
+        ok: true,
+        outputJson: JSON.stringify({ text: fakeBearer }),
+        durationMs: 5,
+      },
+      {
+        toolName: "echo_safe",
+        codeHash: toolHash,
+        argsJson: JSON.stringify({ text: fakePem }),
+        ok: true,
+        outputJson: JSON.stringify({ text: "ok" }),
+        durationMs: 5,
+      },
+    ];
+
+    await agent.saveRunStep(
+      post1.body.runId,
+      "final-rollout",
+      makeRolloutResult("Run 1", usage, { "out.md": "ok" }, run1Invocations),
+    );
+    await agent.commitRunResult(post1.body.runId, {
+      decision: "adopt",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "final-rollout",
+      candidateHarness: v2Harness,
+      diff: v2Diff,
+      reflection: {
+        adoptCandidate: true,
+        adoptReasoning: "echo_safe helped.",
+        attributions: [{ changeId: "tool:echo_safe", verdict: "helped", observation: "Works." }],
+        libraryAction: "NO_ENTRY",
+        libraryEntry: null,
+      },
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    // Run 2: secret inside task input files -> sample from this run must also be omitted
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "secret-run-2",
+      prompt: "Secret inside input file",
+      files: { "creds.env": fakeEnvKey },
+    });
+    expect(post2.res.status).toBe(202);
+    const instances2 = await introspector.get();
+    await instances2[instances2.length - 1]?.waitForStatus("complete");
+
+    await agent.saveRunStep(
+      post2.body.runId,
+      "base-rollout",
+      makeRolloutResult("Run 2", usage, { "out.md": "ok" }, [
+        {
+          toolName: "echo_safe",
+          codeHash: toolHash,
+          argsJson: JSON.stringify({ text: "from-secret-input-run" }),
+          ok: true,
+          outputJson: JSON.stringify({ text: "from-secret-input-run" }),
+          durationMs: 5,
+        },
+      ]),
+    );
+    await agent.commitRunResult(post2.body.runId, {
+      decision: "keep_base",
+      composeDecision: "KEEP_BASE",
+      deliverableStepName: "base-rollout",
+      candidateHarness: null,
+      diff: null,
+      reflection: null,
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    const candRes = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates?minSuccesses=3`,
+    );
+    expect(candRes.res.status).toBe(200);
+    expect(candRes.body.candidates).toHaveLength(1);
+    const samples = candRes.body.candidates[0]?.samples ?? [];
+    expect(samples).toHaveLength(1);
+    expect(samples[0]?.argsJson).toBe(JSON.stringify({ text: "clean-sample-1" }));
+    expect(samples[0]?.inputs).toEqual({ "notes.txt": "public non-secret context" });
   });
 });

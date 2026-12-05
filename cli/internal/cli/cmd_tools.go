@@ -23,16 +23,19 @@ type ToolGraduateFile struct {
 
 // ToolGraduateResult is the structured output for `cf-rsi-harness tools graduate` (used in text & --json modes).
 type ToolGraduateResult struct {
-	Domain          string             `json:"domain"`
-	ToolName        string             `json:"toolName"`
-	CodeHash        string             `json:"codeHash"`
-	DryRun          bool               `json:"dryRun"`
-	IncludedSamples int                `json:"includedSamples"`
-	SkippedSamples  int                `json:"skippedSamples"`
-	Files           []ToolGraduateFile `json:"files"`
-	BaseBranch      string             `json:"baseBranch,omitempty"`
-	Branch          string             `json:"branch,omitempty"`
-	PRURL           string             `json:"prUrl,omitempty"`
+	Domain            string             `json:"domain"`
+	ToolName          string             `json:"toolName"`
+	CodeHash          string             `json:"codeHash"`
+	DryRun            bool               `json:"dryRun"`
+	IncludeSamples    bool               `json:"includeSamples"`
+	GeneratedTestsRan bool               `json:"generatedTestsRan"`
+	IncludedSamples   int                `json:"includedSamples"`
+	SkippedSamples    int                `json:"skippedSamples"`
+	RedactedSamples   int                `json:"redactedSamples"`
+	Files             []ToolGraduateFile `json:"files"`
+	BaseBranch        string             `json:"baseBranch,omitempty"`
+	Branch            string             `json:"branch,omitempty"`
+	PRURL             string             `json:"prUrl,omitempty"`
 }
 
 func newToolsCmd(r *runner) *cobra.Command {
@@ -100,12 +103,14 @@ func newToolsCandidatesCmd(r *runner) *cobra.Command {
 
 func newToolsGraduateCmd(r *runner) *cobra.Command {
 	var (
-		repoRoot       string
-		dryRun         bool
-		openPR         bool
-		baseBranch     string
-		minSuccesses   int
-		maxFailureRate float64
+		repoRoot          string
+		dryRun            bool
+		openPR            bool
+		includeSamples    bool
+		runGeneratedTests bool
+		baseBranch        string
+		minSuccesses      int
+		maxFailureRate    float64
 	)
 
 	cmd := &cobra.Command{
@@ -180,7 +185,12 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 			if err != nil {
 				return runtimeError(fmt.Errorf("generate %s: %w", toolRelPath, err))
 			}
-			testContent, includedSamples, skippedSamples, err := RenderStaticToolTestFile(cand)
+			if cand.CodeHash == "" {
+				cand.CodeHash = api.ComputeCodeHash(cand.Code)
+			}
+			testContent, testStats, err := RenderStaticToolTestFile(cand, TestGenOptions{
+				IncludeSamples: includeSamples,
+			})
 			if err != nil {
 				return runtimeError(fmt.Errorf("generate %s: %w", testRelPath, err))
 			}
@@ -203,6 +213,11 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 				return runtimeError(fmt.Errorf("validate/update %s: %w", registryRelPath, err))
 			}
 
+			if dryRun {
+				toolContent = formatWithLocalBiomeStdin(cmd.Context(), r.deps.RunCommand, absRoot, toolRelPath, toolContent)
+				testContent = formatWithLocalBiomeStdin(cmd.Context(), r.deps.RunCommand, absRoot, testRelPath, testContent)
+			}
+
 			files := []ToolGraduateFile{
 				{Path: toolRelPath, Content: toolContent},
 				{Path: testRelPath, Content: testContent},
@@ -210,13 +225,16 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 			}
 
 			res := ToolGraduateResult{
-				Domain:          cfg.Domain,
-				ToolName:        toolName,
-				CodeHash:        cand.CodeHash,
-				DryRun:          dryRun,
-				IncludedSamples: includedSamples,
-				SkippedSamples:  skippedSamples,
-				Files:           files,
+				Domain:            cfg.Domain,
+				ToolName:          toolName,
+				CodeHash:          cand.CodeHash,
+				DryRun:            dryRun,
+				IncludeSamples:    includeSamples,
+				GeneratedTestsRan: openPR && runGeneratedTests,
+				IncludedSamples:   testStats.IncludedSamples,
+				SkippedSamples:    testStats.SkippedSamples,
+				RedactedSamples:   testStats.RedactedSamples,
+				Files:             files,
 			}
 			if openPR {
 				res.BaseBranch = baseBranch
@@ -240,6 +258,9 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 				return runtimeError(fmt.Errorf("write %s: %w", registryRelPath, err))
 			}
 
+			// Format generated tool/test files using repo-local Biome (pure static formatting, zero JS execution).
+			formatWithLocalBiomeWrite(cmd.Context(), r.deps.RunCommand, absRoot, toolRelPath, testRelPath)
+
 			if openPR {
 				prURL, err := verifyAndOpenGraduationPR(
 					cmd.Context(),
@@ -250,8 +271,9 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 					baseBranch,
 					branchName,
 					files,
-					includedSamples,
-					skippedSamples,
+					testStats,
+					includeSamples,
+					runGeneratedTests,
 				)
 				if err != nil {
 					return runtimeError(err)
@@ -278,7 +300,9 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&repoRoot, "repo-root", ".", "Path to the Workers repository root")
 	f.BoolVar(&dryRun, "dry-run", false, "Preview generated files without writing to disk")
-	f.BoolVar(&openPR, "open-pr", false, "Create branch, run `npm run check`, commit, push, and open a PR via `gh pr create` (never auto-merges)")
+	f.BoolVar(&openPR, "open-pr", false, "Create branch, run static verification checks (Biome + tsc), commit, push, and open a PR via `gh pr create` (never auto-merges)")
+	f.BoolVar(&includeSamples, "include-samples", false, "Embed recorded DO invocation samples into generated Vitest tests (opt-in after reviewing for PII/secrets)")
+	f.BoolVar(&runGeneratedTests, "run-generated-tests", false, "Also run Vitest tests locally during --open-pr via full `npm run check` (default runs static checks only and defers all Vitest execution to human review + CI)")
 	f.StringVar(&baseBranch, "base", defaultGraduateBaseBranch, "Base branch for --open-pr")
 	f.IntVar(&minSuccesses, "min-successes", api.DefaultMinSuccesses, "Minimum successful invocations threshold (1..100)")
 	f.Float64Var(&maxFailureRate, "max-failure-rate", api.DefaultMaxFailureRate, "Maximum failure rate threshold (0.0..1.0)")
@@ -287,6 +311,7 @@ func newToolsGraduateCmd(r *runner) *cobra.Command {
 
 func newToolsMarkGraduatedCmd(r *runner) *cobra.Command {
 	var (
+		repoRoot       string
 		codeHash       string
 		prURL          string
 		keepCustomTool bool
@@ -312,6 +337,8 @@ func newToolsMarkGraduatedCmd(r *runner) *cobra.Command {
 				if err := api.ValidateCodeHash(codeHash); err != nil {
 					return usageError(fmt.Errorf("--code-hash: %w", err))
 				}
+			} else if strings.TrimSpace(repoRoot) == "" {
+				return usageError(errors.New("--repo-root must not be empty when --code-hash is omitted"))
 			}
 
 			if cmd.Flags().Changed("pr-url") {
@@ -320,32 +347,42 @@ func newToolsMarkGraduatedCmd(r *runner) *cobra.Command {
 				}
 			}
 
+			resolvedHash := codeHash
+			if !hashProvided {
+				// Resolve expectedCodeHash from the locally graduated static tool file header
+				// (`// Source-Code-Hash: <sha256>`) rather than fetching the remote active harness,
+				// preventing accidental overwrite of a newer remote tool revision.
+				absRoot, err := filepath.Abs(repoRoot)
+				if err != nil {
+					return runtimeError(fmt.Errorf("resolve --repo-root %q: %w", repoRoot, err))
+				}
+				toolRelPath := filepath.ToSlash(filepath.Join("src", "tools", toolName+".ts"))
+				toolAbsPath, err := ensureInsideRoot(absRoot, toolRelPath)
+				if err != nil {
+					return usageError(err)
+				}
+				rawFile, err := os.ReadFile(toolAbsPath)
+				if err != nil {
+					return runtimeError(fmt.Errorf(
+						"cannot read %s to resolve --code-hash (%v); pass --code-hash <sha256> explicitly or set --repo-root to the graduated repository",
+						toolRelPath,
+						err,
+					))
+				}
+				extracted, err := ExtractSourceCodeHash(string(rawFile))
+				if err != nil {
+					return runtimeError(fmt.Errorf(
+						"cannot resolve --code-hash from %s (%v); pass --code-hash <sha256> explicitly",
+						toolRelPath,
+						err,
+					))
+				}
+				resolvedHash = extracted
+			}
+
 			client, err := r.newClient(cfg)
 			if err != nil {
 				return err
-			}
-
-			resolvedHash := codeHash
-			if !hashProvided {
-				// Auto-resolve codeHash from active HarnessTree (works even AFTER deploy when
-				// GET /tools/candidates excludes tools already registered in STATIC_CUSTOM_TOOLS).
-				harnessResp, err := client.GetHarness(cmd.Context(), cfg.Domain, api.GetHarnessOptions{
-					Limit:          1,
-					IncludeHarness: false,
-				})
-				if err != nil {
-					return runtimeError(fmt.Errorf("fetch active harness to resolve codeHash: %w", err))
-				}
-				tool, ok := harnessResp.Current.Harness.CustomTools[toolName]
-				if !ok {
-					return runtimeError(fmt.Errorf(
-						"custom tool %q not found in active harness v%d for domain %q",
-						toolName,
-						harnessResp.Current.Version,
-						cfg.Domain,
-					))
-				}
-				resolvedHash = api.ComputeCodeHash(tool.Code)
 			}
 
 			remove := !keepCustomTool
@@ -371,7 +408,8 @@ func newToolsMarkGraduatedCmd(r *runner) *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&codeHash, "code-hash", "", "Expected SHA-256 hex digest of custom tool code (auto-computed from active harness if omitted)")
+	f.StringVar(&repoRoot, "repo-root", ".", "Path to the Workers repository root (used to read // Source-Code-Hash when --code-hash is omitted)")
+	f.StringVar(&codeHash, "code-hash", "", "Expected SHA-256 hex digest of custom tool code (auto-read from // Source-Code-Hash in <repo-root>/src/tools/<toolName>.ts if omitted)")
 	f.StringVar(&prURL, "pr-url", "", "Pull request URL for audit trail")
 	f.BoolVar(&keepCustomTool, "keep-custom-tool", false, "Keep tool in DO customTools with graduated=true instead of removing it")
 	return cmd
@@ -452,6 +490,44 @@ func writeGeneratedFile(absPath string, content string) error {
 	return os.WriteFile(absPath, []byte(content), 0o644)
 }
 
+func localBiomeBinary(repoRoot string) (string, bool) {
+	p := filepath.Join(repoRoot, "node_modules", ".bin", "biome")
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return p, true
+}
+
+func formatWithLocalBiomeWrite(ctx context.Context, runCmd CommandRunner, repoRoot string, relPaths ...string) {
+	if runCmd == nil || len(relPaths) == 0 {
+		return
+	}
+	biomeBin, ok := localBiomeBinary(repoRoot)
+	if !ok {
+		return
+	}
+	args := make([]string, 0, 3+len(relPaths))
+	args = append(args, "format", "--write", "--")
+	args = append(args, relPaths...)
+	_, _ = runCmd(ctx, repoRoot, nil, biomeBin, args...)
+}
+
+func formatWithLocalBiomeStdin(ctx context.Context, runCmd CommandRunner, repoRoot string, relPath string, content string) string {
+	if runCmd == nil {
+		return content
+	}
+	biomeBin, ok := localBiomeBinary(repoRoot)
+	if !ok {
+		return content
+	}
+	out, err := runCmd(ctx, repoRoot, strings.NewReader(content), biomeBin, "format", "--stdin-file-path", relPath)
+	if err != nil || len(out) == 0 {
+		return content
+	}
+	return string(out)
+}
+
 func prepareGitBranchForGraduation(
 	ctx context.Context,
 	runCmd CommandRunner,
@@ -494,11 +570,33 @@ func verifyAndOpenGraduationPR(
 	baseBranch string,
 	branchName string,
 	files []ToolGraduateFile,
-	includedSamples int,
-	skippedSamples int,
+	testStats TestGenStats,
+	includeSamples bool,
+	runGeneratedTests bool,
 ) (string, error) {
-	if out, err := runCmd(ctx, repoRoot, nil, "npm", "run", "check"); err != nil {
-		return "", fmt.Errorf("`npm run check` failed on generated tool %q (PR was NOT created): %w\n%s", cand.Name, err, strings.TrimSpace(string(out)))
+	if runGeneratedTests {
+		if out, err := runCmd(ctx, repoRoot, nil, "npm", "run", "check"); err != nil {
+			return "", fmt.Errorf("`npm run check` failed on generated tool %q (PR was NOT created): %w\n%s", cand.Name, err, strings.TrimSpace(string(out)))
+		}
+	} else {
+		// Default safe gate: 100% static, zero-JS-execution verification only.
+		// Both unit and workers Vitest suites statically import `src/tools/registry.ts` -> `./<toolName>`,
+		// so running Vitest locally would execute top-level module code of the unreviewed tool before
+		// AST audit tests run. Defer ALL Vitest execution to human review + CI unless --run-generated-tests is set.
+		safeSteps := []struct {
+			label string
+			name  string
+			args  []string
+		}{
+			{label: "npx biome check .", name: "npx", args: []string{"biome", "check", "."}},
+			{label: "npx tsc --noEmit", name: "npx", args: []string{"tsc", "--noEmit"}},
+			{label: "npx tsc -p tests/tsconfig.json --noEmit", name: "npx", args: []string{"tsc", "-p", "tests/tsconfig.json", "--noEmit"}},
+		}
+		for _, step := range safeSteps {
+			if out, err := runCmd(ctx, repoRoot, nil, step.name, step.args...); err != nil {
+				return "", fmt.Errorf("`%s` failed on generated tool %q (PR was NOT created): %w\n%s", step.label, cand.Name, err, strings.TrimSpace(string(out)))
+			}
+		}
 	}
 
 	addArgs := make([]string, 0, 2+len(files))
@@ -520,7 +618,7 @@ func verifyAndOpenGraduationPR(
 	}
 
 	prTitle := fmt.Sprintf("feat/tools: %s を静的ネイティブツールへ昇格", cand.Name)
-	prBody := buildGraduationPRBody(domain, cand, files, includedSamples, skippedSamples)
+	prBody := buildGraduationPRBody(domain, cand, files, testStats, includeSamples, runGeneratedTests)
 	out, err := runCmd(
 		ctx,
 		repoRoot,
@@ -570,8 +668,9 @@ func buildGraduationPRBody(
 	domain string,
 	cand api.ToolCandidate,
 	files []ToolGraduateFile,
-	includedSamples int,
-	skippedSamples int,
+	testStats TestGenStats,
+	includeSamples bool,
+	runGeneratedTests bool,
 ) string {
 	successRate := "0.0%"
 	if cand.Stats.TotalCalls > 0 {
@@ -588,7 +687,16 @@ func buildGraduationPRBody(
 	fmt.Fprintf(&b, "- **実行実績**: 成功 %d / 合計 %d (成功率 %s, 失敗 %d)\n", cand.Stats.SuccessCalls, cand.Stats.TotalCalls, successRate, cand.Stats.FailureCalls)
 	fmt.Fprintf(&b, "- **平均実行時間**: %.1f ms\n", cand.Stats.AvgDurationMs)
 	fmt.Fprintf(&b, "- **Reflect 帰属 (`helped`)**: %d runs\n", cand.Stats.HelpedRuns)
-	fmt.Fprintf(&b, "- **回帰テストサンプル**: %d 件採用 (%d 件スキップ)\n\n", includedSamples, skippedSamples)
+	if includeSamples {
+		fmt.Fprintf(&b, "- **回帰テストサンプル**: %d 件採用 (%d 件スキップ, うち機密/PII除外 %d 件)\n", testStats.IncludedSamples, testStats.SkippedSamples, testStats.RedactedSamples)
+	} else {
+		b.WriteString("- **回帰テストサンプル**: デフォルト非埋め込み（PII/機密漏洩防止のため `--include-samples` 未指定。合成・契約スモークテストを生成）\n")
+	}
+	if runGeneratedTests {
+		b.WriteString("- **ローカル検証**: `--run-generated-tests` 指定により `npm run check`（Vitest テスト含む）を実行済\n\n")
+	} else {
+		b.WriteString("- **ローカル検証**: 静的検査（Biome・TypeScript 型チェック）のみ実行済（未レビューの生成モジュールを実行しないため、Vitest を含む全テスト実行は人間レビューおよび CI へ委譲）\n\n")
+	}
 
 	b.WriteString("## 生成・更新ファイル\n\n")
 	for _, f := range files {

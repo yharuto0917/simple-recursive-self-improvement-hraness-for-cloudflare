@@ -601,9 +601,18 @@ func FormatToolGraduateResult(w io.Writer, res ToolGraduateResult, theme render.
 		header = "Graduate Tool Preview (dry-run):"
 	}
 	fmt.Fprintf(&buf, "%s %s (domain=%s, codeHash=%s)\n", theme.Title.Render(header), res.ToolName, res.Domain, res.CodeHash)
-	fmt.Fprintf(&buf, "  %-16s %d included, %d skipped\n", "Samples:", res.IncludedSamples, res.SkippedSamples)
+	if res.IncludeSamples {
+		fmt.Fprintf(&buf, "  %-16s %d included, %d skipped (%d redacted)\n", "Samples:", res.IncludedSamples, res.SkippedSamples, res.RedactedSamples)
+	} else {
+		fmt.Fprintf(&buf, "  %-16s %s\n", "Samples:", "omitted by default (pass --include-samples after reviewing data)")
+	}
 	if res.Branch != "" {
 		fmt.Fprintf(&buf, "  %-16s %s (base: %s)\n", "Branch:", res.Branch, res.BaseBranch)
+		if res.GeneratedTestsRan {
+			fmt.Fprintf(&buf, "  %-16s %s\n", "Verification:", "full npm run check (including Vitest tests)")
+		} else {
+			fmt.Fprintf(&buf, "  %-16s %s\n", "Verification:", "static checks only (Biome + tsc; all Vitest execution deferred to human review + CI)")
+		}
 	}
 	if res.PRURL != "" {
 		fmt.Fprintf(&buf, "  %-16s %s\n", "Pull Request:", res.PRURL)

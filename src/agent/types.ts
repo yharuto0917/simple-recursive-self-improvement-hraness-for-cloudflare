@@ -468,6 +468,13 @@ export interface CustomToolInvocationAggRow {
   readonly avg_duration_ms: number | null;
 }
 
+export interface CustomToolStatsRow {
+  readonly total_calls: number;
+  readonly success_calls: number;
+  readonly failure_calls: number;
+  readonly total_duration_ms: number;
+}
+
 export interface CustomToolInvocationSampleRow {
   readonly run_id: string;
   readonly args_json: string;

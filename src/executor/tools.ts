@@ -15,7 +15,7 @@ import {
   validateVirtualFilename,
 } from "../harness";
 import type { CustomToolSandboxRunner } from "../sandbox/types";
-import { STATIC_CUSTOM_TOOLS, type StaticCustomTool } from "../tools";
+import { normalizeStaticToolOutput, STATIC_CUSTOM_TOOLS, type StaticCustomTool } from "../tools";
 import {
   type CustomToolInvocationRecord,
   DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
@@ -753,9 +753,10 @@ export async function executeCustomToolCall(params: {
     : undefined;
   if (staticTool !== undefined) {
     const startedAt = now();
+    const frozenCtx = Object.freeze({ inputs: workspace.inputsRecord });
     let rawOutput: unknown;
     try {
-      rawOutput = await staticTool.run(parsedArgs, { inputs: workspace.inputsRecord });
+      rawOutput = await staticTool.run(parsedArgs, frozenCtx);
     } catch (error: unknown) {
       return {
         outcome: {
@@ -766,11 +767,12 @@ export async function executeCustomToolCall(params: {
     }
     const rawDurationMs = now() - startedAt;
     const durationMs = Number.isFinite(rawDurationMs) ? Math.max(0, Math.round(rawDurationMs)) : 0;
-    const outputValue = rawOutput === undefined ? null : rawOutput;
 
+    let safeOutput: unknown;
     let serializedOutput: string;
     try {
-      serializedOutput = JSON.stringify(outputValue);
+      safeOutput = normalizeStaticToolOutput(rawOutput);
+      serializedOutput = JSON.stringify(safeOutput);
     } catch (error: unknown) {
       return {
         outcome: {
@@ -789,7 +791,6 @@ export async function executeCustomToolCall(params: {
       };
     }
 
-    const safeOutput: unknown = JSON.parse(serializedOutput);
     return {
       outcome: {
         ok: true,

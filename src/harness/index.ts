@@ -1,3 +1,4 @@
+import { validateCustomToolAst } from "./ast-guard";
 import { validateSafeRegex } from "./safe-regex";
 import {
   type AfterToolHook,
@@ -23,6 +24,12 @@ import {
   type VirtualFilenameValidationResult,
 } from "./types";
 
+export {
+  ALLOWED_CUSTOM_TOOL_GLOBALS,
+  FORBIDDEN_CUSTOM_TOOL_PROPERTIES,
+  type ValidateCustomToolAstOptions,
+  validateCustomToolAst,
+} from "./ast-guard";
 export { diffHarnesses } from "./diff";
 export { computeSha256Hex } from "./hash";
 export {
@@ -71,41 +78,6 @@ export {
 const VIRTUAL_FILENAME_REGEX = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: Intentionally detects ASCII control characters in virtual filenames.
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
-const CUSTOM_TOOL_EXPORT_RUN_REGEX = /\bexport\s+(?:async\s+)?function\s+run\s*\(/;
-const UNSAFE_CUSTOM_TOOL_PATTERNS: readonly {
-  readonly label: string;
-  readonly pattern: RegExp;
-}[] = [
-  { label: "eval()", pattern: /\beval\s*\(/ },
-  { label: "new Function / Function()", pattern: /\bnew\s+Function\b|\bFunction\s*\(/ },
-  { label: "dynamic import()", pattern: /\bimport\s*\(/ },
-  { label: "require()", pattern: /\brequire\s*\(/ },
-  { label: "node:child_process", pattern: /\bnode:child_process\b/ },
-  { label: "node:fs", pattern: /\bnode:fs\b/ },
-  { label: "node:net", pattern: /\bnode:net\b/ },
-  { label: "node:http", pattern: /\bnode:http\b/ },
-  { label: "node:http2", pattern: /\bnode:http2\b/ },
-  { label: "node:https", pattern: /\bnode:https\b/ },
-  { label: "node:tls", pattern: /\bnode:tls\b/ },
-  { label: "node:dgram", pattern: /\bnode:dgram\b/ },
-  { label: "node:vm", pattern: /\bnode:vm\b/ },
-  { label: "node:worker_threads", pattern: /\bnode:worker_threads\b/ },
-  { label: "node:os", pattern: /\bnode:os\b/ },
-  { label: "node:dns", pattern: /\bnode:dns\b/ },
-  {
-    label: "bare Node built-in side-effect import",
-    pattern:
-      /\bimport\s*["'`](?:child_process|fs|net|http2?|https|tls|dgram|vm|worker_threads|os|dns)(?:\/[^"'`]*)?["'`]/,
-  },
-  {
-    label: "bare Node built-in import/export",
-    pattern:
-      /\b(?:import|export)(?:\s+(?:type\s+)?(?:[A-Za-z_$][\w$]*|\*\s+as\s+[A-Za-z_$][\w$]*|\*)|\s*\{[^};()=]*\})(?:\s*,\s*(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^};()=]*\}))?\s*from\s*["'`](?:child_process|fs|net|http2?|https|tls|dgram|vm|worker_threads|os|dns)(?:\/[^"'`]*)?["'`]/,
-  },
-  { label: "process.env", pattern: /\bprocess\.env\b/ },
-  { label: "fetch()", pattern: /\bfetch\s*\(/ },
-  { label: "WebSocket", pattern: /\bWebSocket\b/ },
-];
 const ALLOWED_RUNTIME_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "solverModel",
   "improverModel",
@@ -741,23 +713,12 @@ export function validateHarness(tree: HarnessTree): HarnessValidationResult {
         });
       }
 
-      if (!CUSTOM_TOOL_EXPORT_RUN_REGEX.test(tool.code)) {
-        issues.push({
-          code: "INVALID_CUSTOM_TOOL_CODE",
-          path: `customTools.${key}.code`,
-          message: `Custom tool "${key}" code must export "export function run(args, ctx)" or "export async function run(args, ctx)".`,
-        });
-      }
-
-      for (const rule of UNSAFE_CUSTOM_TOOL_PATTERNS) {
-        if (rule.pattern.test(tool.code)) {
-          issues.push({
-            code: "UNSAFE_CUSTOM_TOOL_CODE",
-            path: `customTools.${key}.code`,
-            message: `Custom tool "${key}" code contains forbidden API or token (${rule.label}). Custom tools must be pure portable ESM JavaScript.`,
-          });
-        }
-      }
+      const astIssues = validateCustomToolAst(tool.code, {
+        requireRunExport: true,
+        toolKey: key,
+        codePath: `customTools.${key}.code`,
+      });
+      issues.push(...astIssues);
     }
 
     totalCustomToolChars += tool.description.length + tool.argsSchema.length + tool.code.length;

@@ -115,6 +115,16 @@ func (t *HarnessTab) SetToolCandidates(resp api.ToolCandidatesResponse) {
 	}
 }
 
+// CandidatesLoaded reports whether tool graduation candidates have been fetched for the current view.
+func (t HarnessTab) CandidatesLoaded() bool {
+	return t.candidatesLoaded
+}
+
+// MarkToolCandidatesStale clears the loaded flag so the next visit to the Tools subtab fetches fresh data.
+func (t *HarnessTab) MarkToolCandidatesStale() {
+	t.candidatesLoaded = false
+}
+
 // ActiveVersion returns the currently active harness version, or 0 if not yet loaded.
 func (t HarnessTab) ActiveVersion() int {
 	if !t.loaded {

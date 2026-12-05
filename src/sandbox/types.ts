@@ -76,6 +76,7 @@ export interface SandboxContainerLike {
   start(options?: SandboxContainerStartOptionsLike): void;
   setInactivityTimeout(durationMs: number | bigint): Promise<void>;
   exec(cmd: string[], options?: SandboxExecOptionsLike): Promise<SandboxExecProcessLike>;
+  destroy?(error?: unknown): Promise<void>;
 }
 
 export interface SandboxFilesLike {

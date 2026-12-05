@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -20,11 +20,11 @@ vi.mock("cloudflare:workers", () => ({
 
 import { SandboxFileError, SandboxProtocolError } from "@cloudflare/sandbox";
 import {
+  buildSandboxExecArgv,
   clampSandboxTimeoutMs,
   createToolSandboxRunner,
   decodeToolSandboxRpcResult,
   executeCustomToolInContainer,
-  SANDBOX_EXEC_ARGV,
   SANDBOX_LIMITS,
   SANDBOX_RUNNER_SCRIPT,
   type SandboxContainerLike,
@@ -64,18 +64,21 @@ interface FakeContainerRecorder {
   inactivityTimeouts: Array<number | bigint>;
   execCalls: Array<{ cmd: string[]; options?: SandboxExecOptionsLike }>;
   killCalls: Array<number | undefined>;
+  destroyCalls: unknown[];
 }
 
 function createFakeContainer(options?: {
   running?: boolean;
   images?: Readonly<Record<string, string>>;
   onExec?: (cmd: string[], opts?: SandboxExecOptionsLike) => Promise<SandboxExecProcessLike>;
+  onDestroy?: (error?: unknown) => Promise<void>;
 }): FakeContainerRecorder {
   let running = options?.running ?? false;
   const startCalls: Array<SandboxContainerStartOptionsLike | undefined> = [];
   const inactivityTimeouts: Array<number | bigint> = [];
   const execCalls: Array<{ cmd: string[]; options?: SandboxExecOptionsLike }> = [];
   const killCalls: Array<number | undefined> = [];
+  const destroyCalls: unknown[] = [];
 
   const container: SandboxContainerLike = {
     get running() {
@@ -107,9 +110,16 @@ function createFakeContainer(options?: {
         },
       };
     },
+    async destroy(error?: unknown) {
+      destroyCalls.push(error);
+      running = false;
+      if (options?.onDestroy) {
+        await options.onDestroy(error);
+      }
+    },
   };
 
-  return { container, startCalls, inactivityTimeouts, execCalls, killCalls };
+  return { container, startCalls, inactivityTimeouts, execCalls, killCalls, destroyCalls };
 }
 
 interface FakeFilesRecorder {
@@ -243,7 +253,15 @@ describe("2. Container startup, workspace isolation, and exec invariants", () =>
     expect(writtenFiles.get("/workspace/exec/exec-123/runner.mjs")).toBe(SANDBOX_RUNNER_SCRIPT);
 
     expect(execCalls).toHaveLength(1);
-    expect(execCalls[0]?.cmd).toEqual([...SANDBOX_EXEC_ARGV]);
+    expect(execCalls[0]?.cmd).toEqual([...buildSandboxExecArgv("/workspace/exec/exec-123")]);
+    expect(execCalls[0]?.cmd).toEqual([
+      "node",
+      "--disallow-code-generation-from-strings",
+      "--permission",
+      "--allow-fs-read=/workspace/exec/exec-123",
+      "--allow-fs-write=/workspace/exec/exec-123/payload.json",
+      "runner.mjs",
+    ]);
     expect(execCalls[0]?.options?.cwd).toBe("/workspace/exec/exec-123");
     expect(execCalls[0]?.options?.env).toEqual({ NODE_ENV: "sandbox" });
     expect(execCalls[0]?.options?.signal).toBeInstanceOf(AbortSignal);
@@ -378,11 +396,17 @@ describe("3. Timeout enforcement, AbortController, proc.kill(9), and cleanup", (
     expect(removeCalls).toHaveLength(1);
   });
 
-  it("logs a structured JSON warning if workspace cleanup throws without losing the primary result", async () => {
-    const { container } = createFakeContainer({ running: true });
+  it("logs a structured JSON warning and destroys container if workspace cleanup throws without losing the primary result", async () => {
+    const cleanupErr = makeSandboxFileError(
+      "EBUSY",
+      "remove",
+      "/workspace/exec/cleanup-1",
+      "device busy",
+    );
+    const { container, destroyCalls } = createFakeContainer({ running: true });
     const { files } = createFakeFiles({
       remove: async () => {
-        throw makeSandboxFileError("EBUSY", "remove", "/workspace/exec/cleanup-1", "device busy");
+        throw cleanupErr;
       },
     });
     const warnings: string[] = [];
@@ -395,6 +419,9 @@ describe("3. Timeout enforcement, AbortController, proc.kill(9), and cleanup", (
     });
 
     expect(result.ok).toBe(true);
+    expect(destroyCalls).toHaveLength(1);
+    expect(destroyCalls[0]).toBe(cleanupErr);
+    expect(container.running).toBe(false);
     expect(warnings).toHaveLength(1);
     const parsedWarning = JSON.parse(warnings[0] ?? "{}") as Record<string, unknown>;
     expect(parsedWarning.level).toBe("warn");
@@ -402,6 +429,35 @@ describe("3. Timeout enforcement, AbortController, proc.kill(9), and cleanup", (
     expect(parsedWarning.event).toBe("workspace_cleanup_failed");
     expect(parsedWarning.workDir).toBe("/workspace/exec/cleanup-1");
     expect(String(parsedWarning.error)).toContain("EBUSY");
+  });
+
+  it("does not lose primary result if container.destroy() also throws after cleanup failure", async () => {
+    const { container, destroyCalls } = createFakeContainer({
+      running: true,
+      onDestroy: async () => {
+        throw new Error("destroy RPC unavailable");
+      },
+    });
+    const { files } = createFakeFiles({
+      remove: async () => {
+        throw makeSandboxFileError("EIO", "remove", "/workspace/exec/cleanup-2", "I/O error");
+      },
+    });
+    const warnings: string[] = [];
+
+    const result = await executeCustomToolInContainer(makeInput(), {
+      container,
+      files,
+      createExecId: () => "cleanup-2",
+      warn: (msg) => warnings.push(msg),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(destroyCalls).toHaveLength(1);
+    expect(warnings).toHaveLength(2);
+    const destroyWarning = JSON.parse(warnings[1] ?? "{}") as Record<string, unknown>;
+    expect(destroyWarning.event).toBe("container_destroy_failed");
+    expect(String(destroyWarning.error)).toContain("destroy RPC unavailable");
   });
 });
 
@@ -583,27 +639,34 @@ describe("5. ToolSandbox DO class and @cloudflare/sandbox error guards", () => {
   });
 });
 
-describe("6. Real Node runner.mjs execution with --disallow-code-generation-from-strings", () => {
+describe("6. Real Node runner.mjs execution with --disallow-code-generation-from-strings and --permission", () => {
   async function runRunnerInTempDir(
     code: string,
     args: Record<string, unknown>,
     inputs: Record<string, string>,
+    siblingFiles?: Readonly<Record<string, string>>,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-    const dir = await mkdtemp(join(tmpdir(), "sandbox-runner-test-"));
+    const root = await realpath(await mkdtemp(join(tmpdir(), "sandbox-runner-test-")));
+    const dir = join(root, "exec-current");
+    const siblingDir = join(root, "exec-other");
     try {
+      await mkdir(dir, { recursive: true });
+      if (siblingFiles !== undefined) {
+        await mkdir(siblingDir, { recursive: true });
+        for (const [filename, content] of Object.entries(siblingFiles)) {
+          await writeFile(join(siblingDir, filename), content, "utf8");
+        }
+      }
       await writeFile(join(dir, "tool.mjs"), code, "utf8");
       await writeFile(join(dir, "payload.json"), JSON.stringify({ args, ctx: { inputs } }), "utf8");
       await writeFile(join(dir, "runner.mjs"), SANDBOX_RUNNER_SCRIPT, "utf8");
 
+      const nodeArgs = buildSandboxExecArgv(dir).slice(1);
       try {
-        const { stdout, stderr } = await execFileAsync(
-          process.execPath,
-          ["--disallow-code-generation-from-strings", "runner.mjs"],
-          {
-            cwd: dir,
-            env: { NODE_ENV: "sandbox" } as unknown as NodeJS.ProcessEnv,
-          },
-        );
+        const { stdout, stderr } = await execFileAsync(process.execPath, [...nodeArgs], {
+          cwd: dir,
+          env: { NODE_ENV: "sandbox" } as unknown as NodeJS.ProcessEnv,
+        });
         return { stdout, stderr, exitCode: 0 };
       } catch (error: unknown) {
         const execErr = error as { stdout?: string; stderr?: string; code?: number };
@@ -614,7 +677,7 @@ describe("6. Real Node runner.mjs execution with --disallow-code-generation-from
         };
       }
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
     }
   }
 
@@ -651,6 +714,44 @@ export function run() {
     const parsed = JSON.parse(run.stdout) as { ok: boolean; error?: string };
     expect(parsed.ok).toBe(false);
     expect(parsed.error).toContain("Code generation from strings disallowed");
+  });
+
+  it("unlinks payload.json before importing tool.mjs and blocks sibling directory reads via --permission", async () => {
+    const code = `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+
+export function run() {
+  const payloadStillExists = existsSync("./payload.json");
+  let siblingReadErrorCode = null;
+  try {
+    readFileSync("../exec-other/payload.json", "utf8");
+  } catch (err) {
+    siblingReadErrorCode = err?.code ?? String(err);
+  }
+  let arbitraryWriteErrorCode = null;
+  try {
+    writeFileSync("./leaked.txt", "nope", "utf8");
+  } catch (err) {
+    arbitraryWriteErrorCode = err?.code ?? String(err);
+  }
+  return { payloadStillExists, siblingReadErrorCode, arbitraryWriteErrorCode };
+}
+`;
+    const run = await runRunnerInTempDir(
+      code,
+      {},
+      { "secret.txt": "do-not-leave-on-disk" },
+      { "payload.json": JSON.stringify({ secret: "other-run-secret" }) },
+    );
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({
+      ok: true,
+      output: {
+        payloadStillExists: false,
+        siblingReadErrorCode: "ERR_ACCESS_DENIED",
+        arbitraryWriteErrorCode: "ERR_ACCESS_DENIED",
+      },
+    });
   });
 });
 
