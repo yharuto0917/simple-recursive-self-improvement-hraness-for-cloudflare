@@ -6,8 +6,10 @@ import {
   handleGetHarness,
   handleGetLibrary,
   handleGetRun,
+  handleGetToolCandidates,
   handleHttpError,
   handleListRuns,
+  handleMarkToolGraduated,
   handleNotFound,
   handlePatchConfig,
   methodNotAllowed,
@@ -15,6 +17,7 @@ import {
 } from "./http";
 
 export { DomainHarnessAgent } from "./agent";
+export { ToolSandbox } from "./sandbox";
 export { HarnessWorkflow } from "./workflow";
 
 const app = new Hono<HttpEnv>();
@@ -32,7 +35,15 @@ app
   .all("/domains/:domain/library", methodNotAllowed("GET"))
   .get("/domains/:domain/config", requireDomainAgent, handleGetConfig)
   .patch("/domains/:domain/config", requireDomainAgent, handlePatchConfig)
-  .all("/domains/:domain/config", methodNotAllowed("GET", "PATCH"));
+  .all("/domains/:domain/config", methodNotAllowed("GET", "PATCH"))
+  .get("/domains/:domain/tools/candidates", requireDomainAgent, handleGetToolCandidates)
+  .all("/domains/:domain/tools/candidates", methodNotAllowed("GET"))
+  .post(
+    "/domains/:domain/tools/:toolName/mark-graduated",
+    requireDomainAgent,
+    handleMarkToolGraduated,
+  )
+  .all("/domains/:domain/tools/:toolName/mark-graduated", methodNotAllowed("POST"));
 
 app.notFound(handleNotFound);
 app.onError(handleHttpError);

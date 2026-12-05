@@ -320,7 +320,7 @@ func RenderHelpOverlay(width, height int, theme render.Theme) string {
 			"",
 			theme.SectionTitle.Render("Actions & Config Modal"),
 			row("m", "Open Models & Max Tool Turns config modal"),
-			row("r", "Manual refresh (runs, detail, harness, library, config)"),
+			row("r", "Manual refresh (runs, detail, harness, tools, library, config)"),
 			row("?", "Toggle this help overlay"),
 			row("Esc", "Close help overlay or config modal"),
 			row("q / Ctrl+c", "Quit dashboard"),

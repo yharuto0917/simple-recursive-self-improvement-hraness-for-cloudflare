@@ -1,4 +1,5 @@
 import {
+  type CustomToolPatchOp,
   type HarnessPatch,
   type HarnessValidationIssue,
   type HookPatchOp,
@@ -456,6 +457,109 @@ function parseHookPatchOp(
   return null;
 }
 
+function parseCustomToolPatchOp(
+  raw: unknown,
+  opPath: string,
+  issues: HarnessValidationIssue[],
+): CustomToolPatchOp | null {
+  if (!isPlainRecord(raw)) {
+    pushInvalidOp(issues, opPath, "Custom tool patch operation must be a plain JSON object.");
+    return null;
+  }
+
+  const op = getOwn(raw, "op");
+  const name = getOwn(raw, "name");
+  const description = getOwn(raw, "description");
+  const argsSchema = getOwn(raw, "argsSchema");
+  const code = getOwn(raw, "code");
+
+  let valid = true;
+
+  if (op !== "upsert" && op !== "delete") {
+    pushInvalidOp(issues, `${opPath}.op`, 'Custom tool patch op must be "upsert" or "delete".');
+    valid = false;
+  }
+
+  if (typeof name !== "string" || name.length === 0) {
+    pushInvalidOp(
+      issues,
+      `${opPath}.name`,
+      'Custom tool patch operation requires a non-empty string "name".',
+    );
+    valid = false;
+  }
+
+  if (op === "delete") {
+    if (description !== undefined && description !== null && typeof description !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.description`,
+        'Custom tool delete "description" must be a string, null, or omitted.',
+      );
+      valid = false;
+    }
+    if (argsSchema !== undefined && argsSchema !== null && typeof argsSchema !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.argsSchema`,
+        'Custom tool delete "argsSchema" must be a string, null, or omitted.',
+      );
+      valid = false;
+    }
+    if (code !== undefined && code !== null && typeof code !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.code`,
+        'Custom tool delete "code" must be a string, null, or omitted.',
+      );
+      valid = false;
+    }
+    if (!valid || typeof name !== "string") {
+      return null;
+    }
+    return { op: "delete", name };
+  }
+
+  if (op === "upsert") {
+    if (typeof description !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.description`,
+        'Custom tool upsert operation requires a string "description".',
+      );
+      valid = false;
+    }
+    if (typeof argsSchema !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.argsSchema`,
+        'Custom tool upsert operation requires a string "argsSchema".',
+      );
+      valid = false;
+    }
+    if (typeof code !== "string") {
+      pushInvalidOp(
+        issues,
+        `${opPath}.code`,
+        'Custom tool upsert operation requires a string "code".',
+      );
+      valid = false;
+    }
+    if (
+      !valid ||
+      typeof name !== "string" ||
+      typeof description !== "string" ||
+      typeof argsSchema !== "string" ||
+      typeof code !== "string"
+    ) {
+      return null;
+    }
+    return { op: "upsert", name, description, argsSchema, code };
+  }
+
+  return null;
+}
+
 function parseHarnessPatch(
   raw: unknown,
   basePath: string,
@@ -470,6 +574,7 @@ function parseHarnessPatch(
   const system = getOwn(raw, "system");
   const rawSkillOps = getOwn(raw, "skillOps");
   const rawHookOps = getOwn(raw, "hookOps");
+  const rawCustomToolOps = getOwn(raw, "customToolOps");
 
   let valid = true;
 
@@ -517,6 +622,31 @@ function parseHarnessPatch(
     }
   }
 
+  const customToolOps: CustomToolPatchOp[] = [];
+  if (rawCustomToolOps !== undefined) {
+    if (!Array.isArray(rawCustomToolOps)) {
+      pushInvalidOp(
+        issues,
+        `${basePath}.customToolOps`,
+        `${basePath}.customToolOps must be an array when provided.`,
+      );
+      valid = false;
+    } else {
+      for (let idx = 0; idx < rawCustomToolOps.length; idx += 1) {
+        const parsedOp = parseCustomToolPatchOp(
+          rawCustomToolOps[idx],
+          `${basePath}.customToolOps[${idx}]`,
+          issues,
+        );
+        if (parsedOp === null) {
+          valid = false;
+        } else {
+          customToolOps.push(parsedOp);
+        }
+      }
+    }
+  }
+
   if (!valid || typeof rationale !== "string") {
     return null;
   }
@@ -526,6 +656,7 @@ function parseHarnessPatch(
     ...(typeof system === "string" || system === null ? { system } : {}),
     skillOps,
     hookOps,
+    customToolOps,
   };
 }
 

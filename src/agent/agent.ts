@@ -1,6 +1,7 @@
 import { Agent } from "agents";
 import type { WorkflowStatus } from "agents/workflows";
 import type { RunConfigPatch } from "../harness";
+import { listStaticCustomToolNames } from "../tools";
 import {
   buildDomainConfigResponse,
   resolveDefaultConfig,
@@ -18,6 +19,7 @@ import {
   isRunStepName,
   validateCommitPayload,
   validateLimit,
+  validateMaxFailureRate,
 } from "./mappers";
 import {
   claimNextQueuedRun,
@@ -30,6 +32,8 @@ import {
   isRunStillRunning,
   listLibraryEntries,
   listRunSummaries,
+  listToolCandidates,
+  markToolGraduatedAtomic,
   readDomainConfigRow,
   readRunQueueState,
   recordDispatchFailure,
@@ -51,9 +55,13 @@ import {
   type GetLibraryOptions,
   type GetLibraryResponse,
   type GetRunOptions,
+  type GetToolCandidatesOptions,
+  type GetToolCandidatesResponse,
   type HarnessWorkflowParams,
   type ListRunsOptions,
   type ListRunsResponse,
+  type MarkToolGraduatedInput,
+  type MarkToolGraduatedResult,
   type ReconcileActiveRunPayload,
   type RunDetailResponse,
   type RunExecutionContext,
@@ -229,6 +237,42 @@ export class DomainHarnessAgent extends Agent<Env> {
     const nowIso = new Date().toISOString();
     const nextOverrides = this.runInTx((sql) => upsertDomainConfig(sql, validatedPatch, nowIso));
     return buildDomainConfigResponse(this.name, this.env, nextOverrides, nowIso);
+  }
+
+  async getToolCandidates(options?: GetToolCandidatesOptions): Promise<GetToolCandidatesResponse> {
+    await this.ensureInitialized();
+
+    const minSuccesses = validateLimit(
+      options?.minSuccesses,
+      AGENT_CONSTANTS.DEFAULT_MIN_SUCCESSES,
+      AGENT_CONSTANTS.MIN_SUCCESSES_MIN,
+      AGENT_CONSTANTS.MIN_SUCCESSES_MAX,
+      "minSuccesses",
+    );
+    const maxFailureRate = validateMaxFailureRate(
+      options?.maxFailureRate,
+      AGENT_CONSTANTS.DEFAULT_MAX_FAILURE_RATE,
+      "maxFailureRate",
+    );
+    const staticToolNames = new Set(listStaticCustomToolNames());
+
+    return this.runInTx((sql) =>
+      listToolCandidates(sql, this.name, { minSuccesses, maxFailureRate }, staticToolNames),
+    );
+  }
+
+  async markToolGraduated(input: MarkToolGraduatedInput): Promise<MarkToolGraduatedResult> {
+    await this.ensureInitialized();
+
+    if (typeof input.toolName !== "string" || input.toolName.trim().length === 0) {
+      throw new Error("markToolGraduated requires a non-empty string toolName.");
+    }
+    if (typeof input.expectedCodeHash !== "string" || input.expectedCodeHash.trim().length === 0) {
+      throw new Error("markToolGraduated requires a non-empty string expectedCodeHash.");
+    }
+
+    const nowIso = new Date().toISOString();
+    return this.runInTx((sql) => markToolGraduatedAtomic(sql, this.name, input, nowIso));
   }
 
   async getRunExecutionContext(runId: string): Promise<RunExecutionContext> {

@@ -26,6 +26,7 @@ type Client interface {
 	ListRuns(ctx context.Context, domain string, opts api.ListRunsOptions) (api.RunListResponse, error)
 	GetRun(ctx context.Context, domain string, runID string, opts api.GetRunOptions) (api.RunDetailResponse, error)
 	GetHarness(ctx context.Context, domain string, opts api.GetHarnessOptions) (api.HarnessResponse, error)
+	ListToolCandidates(ctx context.Context, domain string, opts api.ListToolCandidatesOptions) (api.ToolCandidatesResponse, error)
 	ListLibrary(ctx context.Context, domain string, opts api.ListLibraryOptions) (api.LibraryResponse, error)
 	GetConfig(ctx context.Context, domain string) (api.DomainConfigResponse, error)
 	PatchConfig(ctx context.Context, domain string, req api.ConfigPatchRequest) (api.DomainConfigResponse, error)
@@ -140,7 +141,7 @@ func AllRunsSubTabs() []RunsSubTab {
 	}
 }
 
-// HarnessSubTab identifies the 4 detail subtabs on the Harness tab.
+// HarnessSubTab identifies the 5 detail subtabs on the Harness tab.
 type HarnessSubTab int
 
 const (
@@ -148,6 +149,7 @@ const (
 	HarnessSubSystem
 	HarnessSubSkills
 	HarnessSubHooks
+	HarnessSubTools
 	harnessSubCount
 )
 
@@ -162,6 +164,8 @@ func (s HarnessSubTab) String() string {
 		return "Skills"
 	case HarnessSubHooks:
 		return "Hooks"
+	case HarnessSubTools:
+		return "Tools"
 	default:
 		return "Diff"
 	}
@@ -184,6 +188,7 @@ func AllHarnessSubTabs() []HarnessSubTab {
 		HarnessSubSystem,
 		HarnessSubSkills,
 		HarnessSubHooks,
+		HarnessSubTools,
 	}
 }
 
@@ -207,6 +212,13 @@ type runDetailLoadedMsg struct {
 type harnessLoadedMsg struct {
 	seq      uint64
 	resp     api.HarnessResponse
+	err      error
+	loadedAt time.Time
+}
+
+type toolCandidatesLoadedMsg struct {
+	seq      uint64
+	resp     api.ToolCandidatesResponse
 	err      error
 	loadedAt time.Time
 }
@@ -307,6 +319,22 @@ func fetchHarnessCmd(
 			IncludeHarness: true,
 		})
 		return harnessLoadedMsg{seq: seq, resp: resp, err: err, loadedAt: currentTime(nowFn)}
+	}
+}
+
+func fetchToolCandidatesCmd(
+	base context.Context,
+	timeout time.Duration,
+	client Client,
+	domain string,
+	seq uint64,
+	nowFn func() time.Time,
+) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := requestContext(base, timeout)
+		defer cancel()
+		resp, err := client.ListToolCandidates(ctx, domain, api.ListToolCandidatesOptions{})
+		return toolCandidatesLoadedMsg{seq: seq, resp: resp, err: err, loadedAt: currentTime(nowFn)}
 	}
 }
 

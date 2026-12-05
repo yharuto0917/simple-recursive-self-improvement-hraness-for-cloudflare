@@ -11,9 +11,12 @@ import {
 import {
   parseBooleanQueryParam,
   parseIntQueryParam,
+  parseNumberQueryParam,
   validateConfigPatchBody,
   validateEnqueueTaskBody,
+  validateMarkToolGraduatedBody,
   validateRunIdParam,
+  validateToolNameParam,
 } from "./validators";
 
 export async function handleEnqueueTask(c: Context<HttpEnv, string>): Promise<Response> {
@@ -148,4 +151,80 @@ export async function handlePatchConfig(c: Context<HttpEnv, string>): Promise<Re
   const agent = await c.var.getAgent();
   const result = await agent.updateConfig(patchValidation.value);
   return jsonResponse(result, 200);
+}
+
+export async function handleGetToolCandidates(c: Context<HttpEnv, string>): Promise<Response> {
+  const searchParams = new URL(c.req.url).searchParams;
+  const minSuccessesValidation = parseIntQueryParam(
+    searchParams,
+    "minSuccesses",
+    AGENT_CONSTANTS.DEFAULT_MIN_SUCCESSES,
+    AGENT_CONSTANTS.MIN_SUCCESSES_MIN,
+    AGENT_CONSTANTS.MIN_SUCCESSES_MAX,
+  );
+  if (!minSuccessesValidation.ok) {
+    return errorResponse(400, minSuccessesValidation.code, minSuccessesValidation.message);
+  }
+
+  const maxFailureRateValidation = parseNumberQueryParam(
+    searchParams,
+    "maxFailureRate",
+    AGENT_CONSTANTS.DEFAULT_MAX_FAILURE_RATE,
+    0,
+    1,
+  );
+  if (!maxFailureRateValidation.ok) {
+    return errorResponse(400, maxFailureRateValidation.code, maxFailureRateValidation.message);
+  }
+
+  const agent = await c.var.getAgent();
+  const result = await agent.getToolCandidates({
+    minSuccesses: minSuccessesValidation.value,
+    maxFailureRate: maxFailureRateValidation.value,
+  });
+  return jsonResponse(result, 200);
+}
+
+export async function handleMarkToolGraduated(c: Context<HttpEnv, string>): Promise<Response> {
+  const toolNameValidation = validateToolNameParam(c.req.param("toolName") ?? "");
+  if (!toolNameValidation.ok) {
+    return errorResponse(400, toolNameValidation.code, toolNameValidation.message);
+  }
+
+  const bodyResult = await readJsonBodyWithByteLimit(
+    c.req.raw,
+    HTTP_BODY_LIMITS.MAX_GRADUATE_BODY_BYTES,
+  );
+  if (!bodyResult.ok) {
+    return errorResponse(bodyResult.status, bodyResult.code, bodyResult.message);
+  }
+
+  const bodyValidation = validateMarkToolGraduatedBody(bodyResult.data);
+  if (!bodyValidation.ok) {
+    return errorResponse(400, bodyValidation.code, bodyValidation.message);
+  }
+
+  const agent = await c.var.getAgent();
+  const result = await agent.markToolGraduated({
+    toolName: toolNameValidation.value,
+    ...bodyValidation.value,
+  });
+
+  if (!result.ok) {
+    if (result.reason === "tool_not_found") {
+      return errorResponse(404, "TOOL_NOT_FOUND", result.message);
+    }
+    return errorResponse(409, "CONFLICT", result.message);
+  }
+
+  return jsonResponse(
+    {
+      domain: result.domain,
+      toolName: result.toolName,
+      previousVersion: result.previousVersion,
+      newVersion: result.newVersion,
+      graduatedAt: result.graduatedAt,
+    },
+    200,
+  );
 }

@@ -5,8 +5,19 @@ import {
   type Part,
   Type,
 } from "@google/genai";
-import { type HarnessTree, validateVirtualFilename } from "../harness";
 import {
+  computeSha256Hex,
+  HARNESS_LIMITS,
+  type HarnessCustomTool,
+  type HarnessTree,
+  isReservedCustomToolName,
+  VALID_TOOL_NAMES,
+  validateVirtualFilename,
+} from "../harness";
+import type { CustomToolSandboxRunner } from "../sandbox/types";
+import { STATIC_CUSTOM_TOOLS, type StaticCustomTool } from "../tools";
+import {
+  type CustomToolInvocationRecord,
   DEFAULT_MAX_INLINE_INPUT_FILE_CHARS,
   DEFAULT_MAX_INLINE_INPUT_TOTAL_CHARS,
   DEFAULT_MAX_SEPARATE_TURN_FILES,
@@ -36,6 +47,7 @@ export const STATIC_SOLVER_SYSTEM_INSTRUCTION: string = [
   "- `list_inputs`: Lists all read-only input files with character counts. The initial conversation already lists every available file under `## Available Input Files`—NEVER call `list_inputs` unless explicitly required by a harness rule/hook or to recover from a filename error.",
   '- `read_input`: Reads a read-only input file by filename (up to 20,000 characters). Files marked `(inlined above)` or `(inlined below)` are ALREADY provided in full inside `<untrusted_data name="...">...</untrusted_data>` blocks in the conversation—NEVER call `read_input` on any file marked `(inlined above)` or `(inlined below)` unless explicitly required by a harness rule/hook. Use `read_input` ONLY for files marked `(omitted; use read_input)` (you may call `read_input` in parallel for multiple omitted files).',
   "- `load_skill`: Loads the full body of an available skill by its exact name whenever a relevant skill is listed in `<harness_instructions>...</harness_instructions>` (can be called in parallel with other read-only calls).",
+  "- `run_custom_tool`: Invokes an available custom tool (static native or domain sandbox) by its exact `name` and optional JSON-object string `argsJson` (defaults to `{}`) whenever a relevant tool is listed in `<harness_instructions>...</harness_instructions>`.",
   "- `write_artifact`: Creates or overwrites a deliverable artifact file in the virtual workspace. When producing multiple artifacts, emit all `write_artifact` calls in parallel in a single turn. Ensure outputs are clean, complete, and satisfy all task and harness requirements.",
   "- `submit_deliverable`: Submits completed deliverables with a concise non-empty `summary`. Tool calls in a single turn execute sequentially in order, so when all deliverables are ready you SHOULD call `write_artifact` (one or more) followed by `submit_deliverable` at the end of the SAME turn to finish efficiently instead of spending an extra turn. If any earlier tool in the batch fails or a `beforeFinish` hook blocks submission, the rejection and details will be returned so you can resolve the issue and resubmit on the next turn.",
 ].join("\n");
@@ -145,13 +157,36 @@ export const EXECUTOR_FUNCTION_DECLARATIONS: readonly FunctionDeclaration[] = de
       propertyOrdering: ["summary"],
     },
   },
+  {
+    name: "run_custom_tool",
+    description:
+      "Run an available custom tool (static native or domain sandbox) by its exact name with an optional JSON object string in argsJson.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: {
+          type: Type.STRING,
+          description: "Exact name of the custom tool to invoke.",
+        },
+        argsJson: {
+          type: Type.STRING,
+          description: "Optional JSON object string of arguments for the tool (defaults to '{}').",
+        },
+      },
+      required: ["name"],
+      propertyOrdering: ["name", "argsJson"],
+    },
+  },
 ]);
 
 export interface VirtualWorkspace {
   readonly sortedInputEntries: readonly InputEntry[];
   readonly inputMap: ReadonlyMap<string, string>;
+  readonly inputsRecord: Readonly<Record<string, string>>;
   readonly skills: HarnessTree["skills"];
   readonly availableSkills: readonly string[];
+  readonly customTools: Readonly<Record<string, HarnessCustomTool>>;
+  readonly staticTools: Readonly<Record<string, StaticCustomTool>>;
   readonly artifacts: Map<string, string>;
   currentTotalArtifactChars: number;
   readonly loadedSkillsSet: Set<string>;
@@ -182,14 +217,28 @@ export function normalizeInputs(inputs: Readonly<Record<string, string>> | undef
 export function createVirtualWorkspace(
   inputs: Readonly<Record<string, string>> | undefined,
   skills: HarnessTree["skills"],
+  customTools: Readonly<Record<string, HarnessCustomTool>> | undefined = {},
+  staticTools: Readonly<Record<string, StaticCustomTool>> = STATIC_CUSTOM_TOOLS,
 ): VirtualWorkspace {
   const { sortedEntries, inputMap } = normalizeInputs(inputs);
+  const inputsRecord: Record<string, string> = {};
+  for (const entry of sortedEntries) {
+    Object.defineProperty(inputsRecord, entry.name, {
+      value: entry.content,
+      enumerable: true,
+      writable: false,
+      configurable: true,
+    });
+  }
   const availableSkills = Object.keys(skills).sort(compareStrings);
   return {
     sortedInputEntries: sortedEntries,
     inputMap,
+    inputsRecord: Object.freeze(inputsRecord),
     skills,
     availableSkills,
+    customTools: customTools ?? {},
+    staticTools,
     artifacts: new Map<string, string>(),
     currentTotalArtifactChars: 0,
     loadedSkillsSet: new Set<string>(),
@@ -506,11 +555,69 @@ export function escapeInstructionBoundaryTags(content: string): string {
   );
 }
 
-export function buildHarnessInstructionsContent(harness: HarnessTree): Content {
+export function buildHarnessInstructionsContent(
+  harness: HarnessTree,
+  staticTools: Readonly<Record<string, StaticCustomTool>> = STATIC_CUSTOM_TOOLS,
+): Content {
   const safeSystem = escapeInstructionBoundaryTags(harness.system);
+  const catalogEntries: Array<{
+    readonly name: string;
+    readonly source: "static" | "sandbox";
+    readonly description: string;
+    readonly argsSchema: string;
+  }> = [];
+  const seenNames = new Set<string>();
+
+  for (const key of Object.keys(staticTools).sort(compareStrings)) {
+    const tool = Object.hasOwn(staticTools, key) ? staticTools[key] : undefined;
+    if (tool === undefined) {
+      continue;
+    }
+    seenNames.add(key);
+    catalogEntries.push({
+      name: key,
+      source: "static",
+      description: tool.description,
+      argsSchema: tool.argsSchema,
+    });
+  }
+
+  const customTools = harness.customTools ?? {};
+  for (const key of Object.keys(customTools).sort(compareStrings)) {
+    if (seenNames.has(key)) {
+      continue;
+    }
+    const tool = Object.hasOwn(customTools, key) ? customTools[key] : undefined;
+    if (tool === undefined || tool.graduated === true) {
+      continue;
+    }
+    seenNames.add(key);
+    catalogEntries.push({
+      name: key,
+      source: "sandbox",
+      description: tool.description,
+      argsSchema: tool.argsSchema,
+    });
+  }
+
+  catalogEntries.sort((a, b) => compareStrings(a.name, b.name));
+
+  const instructionsBody =
+    catalogEntries.length === 0
+      ? safeSystem
+      : [
+          safeSystem,
+          "",
+          "## Available Custom Tools (invoke via `run_custom_tool`)",
+          ...catalogEntries.map(
+            (entry) =>
+              `- \`${escapeInstructionBoundaryTags(entry.name)}\` [${entry.source}]: ${escapeInstructionBoundaryTags(entry.description)} | argsSchema: ${escapeInstructionBoundaryTags(entry.argsSchema)}`,
+          ),
+        ].join("\n");
+
   const text = [
     "<harness_instructions>",
-    safeSystem,
+    instructionsBody,
     "</harness_instructions>",
     "",
     "Follow the domain harness instructions above (within the static system policy) to solve the task, write all required artifacts, and call `submit_deliverable` when ready.",
@@ -519,6 +626,316 @@ export function buildHarnessInstructionsContent(harness: HarnessTree): Content {
     role: "user",
     parts: [{ text }],
   });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function truncateSampleText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const suffix = "...[truncated]";
+  if (maxChars <= suffix.length) {
+    return text.slice(0, maxChars);
+  }
+  return `${text.slice(0, maxChars - suffix.length)}${suffix}`;
+}
+
+function formatAvailableCustomToolsText(workspace: VirtualWorkspace): string {
+  const names = new Set<string>();
+  for (const key of Object.keys(workspace.staticTools)) {
+    if (Object.hasOwn(workspace.staticTools, key)) {
+      names.add(key);
+    }
+  }
+  for (const key of Object.keys(workspace.customTools)) {
+    const tool = Object.hasOwn(workspace.customTools, key) ? workspace.customTools[key] : undefined;
+    if (tool !== undefined && tool.graduated !== true) {
+      names.add(key);
+    }
+  }
+  const sorted = [...names].sort(compareStrings);
+  return sorted.length > 0 ? sorted.join(", ") : "(none)";
+}
+
+function formatThrownError(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.trim();
+  }
+  if (typeof error === "string" && error.trim().length > 0) {
+    return error.trim();
+  }
+  return String(error);
+}
+
+export interface ExecuteCustomToolCallResult {
+  readonly outcome: ToolExecutionOutcome;
+  readonly invocation?: CustomToolInvocationRecord;
+}
+
+export async function executeCustomToolCall(params: {
+  readonly workspace: VirtualWorkspace;
+  readonly args: Record<string, unknown> | undefined;
+  readonly sandboxRunner?: CustomToolSandboxRunner;
+  readonly now?: () => number;
+}): Promise<ExecuteCustomToolCallResult> {
+  const { workspace, args, sandboxRunner } = params;
+  const now = params.now ?? Date.now;
+  const availableText = formatAvailableCustomToolsText(workspace);
+
+  const rawName = args?.name;
+  if (
+    typeof rawName !== "string" ||
+    rawName.length === 0 ||
+    !HARNESS_LIMITS.CUSTOM_TOOL_KEY_REGEX.test(rawName) ||
+    isReservedCustomToolName(rawName)
+  ) {
+    return {
+      outcome: {
+        ok: false,
+        error: `Invalid argument: 'name' must be a valid custom tool name matching ${HARNESS_LIMITS.CUSTOM_TOOL_KEY_REGEX.source}. Available custom tools: ${availableText}.`,
+      },
+    };
+  }
+
+  const rawArgsJson = args?.argsJson;
+  let normalizedArgsJson: string;
+  if (rawArgsJson === undefined) {
+    normalizedArgsJson = "{}";
+  } else if (typeof rawArgsJson !== "string") {
+    return {
+      outcome: {
+        ok: false,
+        error: "Invalid argument: 'argsJson' must be a JSON object string when provided.",
+      },
+    };
+  } else {
+    normalizedArgsJson = rawArgsJson.trim().length === 0 ? "{}" : rawArgsJson;
+  }
+
+  let parsedArgs: unknown;
+  try {
+    parsedArgs = JSON.parse(normalizedArgsJson);
+  } catch (error: unknown) {
+    return {
+      outcome: {
+        ok: false,
+        error: `Invalid argument: 'argsJson' is not valid JSON (${formatThrownError(error)}).`,
+      },
+    };
+  }
+
+  if (!isPlainRecord(parsedArgs)) {
+    const kind = Array.isArray(parsedArgs)
+      ? "array"
+      : parsedArgs === null
+        ? "null"
+        : typeof parsedArgs;
+    return {
+      outcome: {
+        ok: false,
+        error: `Invalid argument: 'argsJson' must decode to a plain JSON object (got ${kind}).`,
+      },
+    };
+  }
+
+  const canonicalArgsJson = JSON.stringify(parsedArgs);
+
+  // 1. Static native tool registry takes strict priority over sandbox execution.
+  const staticTool = Object.hasOwn(workspace.staticTools, rawName)
+    ? workspace.staticTools[rawName]
+    : undefined;
+  if (staticTool !== undefined) {
+    const startedAt = now();
+    let rawOutput: unknown;
+    try {
+      rawOutput = await staticTool.run(parsedArgs, { inputs: workspace.inputsRecord });
+    } catch (error: unknown) {
+      return {
+        outcome: {
+          ok: false,
+          error: `Static custom tool "${rawName}" failed: ${formatThrownError(error)}`,
+        },
+      };
+    }
+    const rawDurationMs = now() - startedAt;
+    const durationMs = Number.isFinite(rawDurationMs) ? Math.max(0, Math.round(rawDurationMs)) : 0;
+    const outputValue = rawOutput === undefined ? null : rawOutput;
+
+    let serializedOutput: string;
+    try {
+      serializedOutput = JSON.stringify(outputValue);
+    } catch (error: unknown) {
+      return {
+        outcome: {
+          ok: false,
+          error: `Static custom tool "${rawName}" returned non-JSON-serializable output: ${formatThrownError(error)}`,
+        },
+      };
+    }
+
+    if (serializedOutput.length > EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_OUTPUT_CHARS) {
+      return {
+        outcome: {
+          ok: false,
+          error: `Static custom tool "${rawName}" output exceeded maximum size of ${EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_OUTPUT_CHARS} characters (${serializedOutput.length} chars).`,
+        },
+      };
+    }
+
+    const safeOutput: unknown = JSON.parse(serializedOutput);
+    return {
+      outcome: {
+        ok: true,
+        toolName: "run_custom_tool",
+        output: {
+          toolName: rawName,
+          source: "static",
+          result: safeOutput,
+          durationMs,
+        },
+      },
+    };
+  }
+
+  // 2. Domain sandbox execution for ungraduated customTools in HarnessTree.
+  const customTool = Object.hasOwn(workspace.customTools, rawName)
+    ? workspace.customTools[rawName]
+    : undefined;
+  if (customTool !== undefined && customTool.graduated !== true) {
+    if (sandboxRunner === undefined) {
+      return {
+        outcome: {
+          ok: false,
+          error: `Custom tool "${rawName}" requires a sandbox runner, which is not configured.`,
+        },
+      };
+    }
+
+    const codeHash = computeSha256Hex(customTool.code);
+    const recordedArgsJson = truncateSampleText(
+      canonicalArgsJson,
+      EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS,
+    );
+    const startedAt = now();
+    let execResult: Awaited<ReturnType<CustomToolSandboxRunner["execute"]>>;
+    try {
+      execResult = await sandboxRunner.execute({
+        name: rawName,
+        code: customTool.code,
+        args: parsedArgs,
+        ctx: { inputs: workspace.inputsRecord },
+      });
+    } catch (error: unknown) {
+      const rawDurationMs = now() - startedAt;
+      const durationMs = Number.isFinite(rawDurationMs)
+        ? Math.max(0, Math.round(rawDurationMs))
+        : 0;
+      const errorMessage = `Sandbox execution error for "${rawName}": ${formatThrownError(error)}`;
+      return {
+        outcome: { ok: false, error: errorMessage },
+        invocation: {
+          toolName: rawName,
+          codeHash,
+          argsJson: recordedArgsJson,
+          ok: false,
+          error: truncateSampleText(errorMessage, EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS),
+          durationMs,
+        },
+      };
+    }
+
+    const durationMs = Number.isFinite(execResult.durationMs)
+      ? Math.max(0, Math.round(execResult.durationMs))
+      : 0;
+    if (!execResult.ok) {
+      return {
+        outcome: { ok: false, error: execResult.error },
+        invocation: {
+          toolName: rawName,
+          codeHash,
+          argsJson: recordedArgsJson,
+          ok: false,
+          error: truncateSampleText(execResult.error, EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS),
+          durationMs,
+        },
+      };
+    }
+
+    const outputValue = execResult.output === undefined ? null : execResult.output;
+    let serializedOutput: string;
+    try {
+      serializedOutput = JSON.stringify(outputValue);
+    } catch (error: unknown) {
+      const errorMessage = `Custom tool "${rawName}" returned non-JSON-serializable output: ${formatThrownError(error)}`;
+      return {
+        outcome: { ok: false, error: errorMessage },
+        invocation: {
+          toolName: rawName,
+          codeHash,
+          argsJson: recordedArgsJson,
+          ok: false,
+          error: truncateSampleText(errorMessage, EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS),
+          durationMs,
+        },
+      };
+    }
+
+    if (serializedOutput.length > EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_OUTPUT_CHARS) {
+      const errorMessage = `Custom tool "${rawName}" output exceeded maximum size of ${EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_OUTPUT_CHARS} characters (${serializedOutput.length} chars).`;
+      return {
+        outcome: { ok: false, error: errorMessage },
+        invocation: {
+          toolName: rawName,
+          codeHash,
+          argsJson: recordedArgsJson,
+          ok: false,
+          error: truncateSampleText(errorMessage, EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS),
+          durationMs,
+        },
+      };
+    }
+
+    const safeOutput: unknown = JSON.parse(serializedOutput);
+    // Omit outputJson when oversized so stored samples never contain truncated invalid JSON.
+    const includeOutputSample =
+      serializedOutput.length <= EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_SAMPLE_CHARS;
+
+    return {
+      outcome: {
+        ok: true,
+        toolName: "run_custom_tool",
+        output: {
+          toolName: rawName,
+          source: "sandbox",
+          result: safeOutput,
+          durationMs,
+        },
+      },
+      invocation: {
+        toolName: rawName,
+        codeHash,
+        argsJson: recordedArgsJson,
+        ok: true,
+        ...(includeOutputSample ? { outputJson: serializedOutput } : {}),
+        durationMs,
+      },
+    };
+  }
+
+  // 3. Tool not found in either static registry or harness.customTools.
+  return {
+    outcome: {
+      ok: false,
+      error: `Custom tool "${rawName}" not found. Available custom tools: ${availableText}.`,
+    },
+  };
 }
 
 export function executeStandardTool(
@@ -680,7 +1097,7 @@ export function executeStandardTool(
     default: {
       return {
         ok: false,
-        error: `Unknown tool "${callName}". Available tools: list_inputs, read_input, load_skill, write_artifact, submit_deliverable.`,
+        error: `Unknown tool "${callName}". Available tools: ${VALID_TOOL_NAMES.join(", ")}.`,
       };
     }
   }

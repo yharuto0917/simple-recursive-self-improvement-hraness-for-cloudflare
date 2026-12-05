@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -800,5 +801,147 @@ func TestFindStepAndAPIErrorString(t *testing.T) {
 	e2 := &APIError{StatusCode: 502, Message: "Bad Gateway"}
 	if got := e2.Error(); got != "API error 502: Bad Gateway" {
 		t.Errorf("APIError.Error() without code = %q", got)
+	}
+}
+
+func TestValidateToolGraduationFieldsAndCodeHash(t *testing.T) {
+	validNames := []string{
+		"a",
+		"0",
+		"csv-sum",
+		"parse_json_v2",
+		"a" + strings.Repeat("b", 47), // 48 chars max
+	}
+	for _, name := range validNames {
+		if err := ValidateToolName(name); err != nil {
+			t.Errorf("ValidateToolName(%q) unexpected error: %v", name, err)
+		}
+	}
+
+	invalidNames := []string{
+		"",
+		"UpperCase",
+		"-leading-dash",
+		"_leading_under",
+		"has.dot",
+		"has/slash",
+		"../escape",
+		"a" + strings.Repeat("b", 48), // 49 chars
+		// 6 built-in executor tools
+		"list_inputs",
+		"read_input",
+		"load_skill",
+		"write_artifact",
+		"submit_deliverable",
+		"run_custom_tool",
+		// 3 reserved static tool module filenames
+		"index",
+		"registry",
+		"types",
+	}
+	for _, name := range invalidNames {
+		if err := ValidateToolName(name); err == nil {
+			t.Errorf("ValidateToolName(%q) expected error, got nil", name)
+		}
+	}
+
+	for _, n := range []int{1, 3, 100} {
+		if err := ValidateMinSuccesses(n); err != nil {
+			t.Errorf("ValidateMinSuccesses(%d) unexpected error: %v", n, err)
+		}
+	}
+	for _, n := range []int{-1, 0, 101} {
+		if err := ValidateMinSuccesses(n); err == nil {
+			t.Errorf("ValidateMinSuccesses(%d) expected error, got nil", n)
+		}
+	}
+
+	for _, r := range []float64{0, 0.2, 1} {
+		if err := ValidateMaxFailureRate(r); err != nil {
+			t.Errorf("ValidateMaxFailureRate(%v) unexpected error: %v", r, err)
+		}
+	}
+	for _, r := range []float64{-0.01, 1.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := ValidateMaxFailureRate(r); err == nil {
+			t.Errorf("ValidateMaxFailureRate(%v) expected error, got nil", r)
+		}
+	}
+
+	// Known SHA-256 hex digest of "export function run() { return 1; }"
+	code := "export function run() { return 1; }"
+	hash := ComputeCodeHash(code)
+	if len(hash) != 64 {
+		t.Fatalf("ComputeCodeHash len = %d, want 64", len(hash))
+	}
+	if err := ValidateCodeHash(hash); err != nil {
+		t.Errorf("ValidateCodeHash(%q) unexpected error: %v", hash, err)
+	}
+	for _, bad := range []string{"", "abc", strings.Repeat("A", 64), strings.Repeat("g", 64), strings.Repeat("0", 63), strings.Repeat("0", 65)} {
+		if err := ValidateCodeHash(bad); err == nil {
+			t.Errorf("ValidateCodeHash(%q) expected error, got nil", bad)
+		}
+	}
+
+	if err := ValidatePRURL("https://github.com/org/repo/pull/42"); err != nil {
+		t.Errorf("ValidatePRURL valid failed: %v", err)
+	}
+	exactMaxPRURL := "https://github.com/" + strings.Repeat("a", MaxPRURLChars-len("https://github.com/"))
+	if err := ValidatePRURL(exactMaxPRURL); err != nil {
+		t.Errorf("ValidatePRURL(%d chars) unexpected error: %v", MaxPRURLChars, err)
+	}
+	if err := ValidatePRURL(exactMaxPRURL + "b"); err == nil {
+		t.Errorf("ValidatePRURL(%d chars) expected error, got nil", MaxPRURLChars+1)
+	}
+	for _, bad := range []string{"", " https://github.com/a/b/pull/1", "ftp://github.com/a/b/pull/1", "https://user:pass@github.com/a/b/pull/1", "https://github.com/a\n/b"} {
+		if err := ValidatePRURL(bad); err == nil {
+			t.Errorf("ValidatePRURL(%q) expected error, got nil", bad)
+		}
+	}
+
+	removeFalse := false
+	validReq := MarkToolGraduatedRequest{
+		ExpectedCodeHash:      hash,
+		PRURL:                 "https://github.com/org/repo/pull/13",
+		RemoveFromCustomTools: &removeFalse,
+	}
+	if err := ValidateMarkToolGraduatedRequest(validReq); err != nil {
+		t.Errorf("ValidateMarkToolGraduatedRequest valid failed: %v", err)
+	}
+	if err := ValidateMarkToolGraduatedRequest(MarkToolGraduatedRequest{ExpectedCodeHash: "bad"}); err == nil {
+		t.Errorf("ValidateMarkToolGraduatedRequest bad hash expected error")
+	}
+}
+
+func TestHarnessTreeCustomToolsBackwardCompatAndDecode(t *testing.T) {
+	// Legacy HarnessTree without customTools decodes cleanly to nil map
+	var legacy HarnessTree
+	if err := json.Unmarshal([]byte(`{"system":"seed","skills":{},"hooks":[]}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy HarnessTree: %v", err)
+	}
+	if len(legacy.CustomTools) != 0 {
+		t.Errorf("expected empty CustomTools for legacy HarnessTree, got %+v", legacy.CustomTools)
+	}
+
+	// HarnessTree with customTools + graduated flag
+	var modern HarnessTree
+	raw := `{
+		"system": "Use csv_sum when summing CSV.",
+		"skills": {},
+		"hooks": [],
+		"customTools": {
+			"csv_sum": {
+				"description": "Sum CSV numeric column",
+				"argsSchema": "{\"values\":\"number[]\"}",
+				"code": "export function run(args) { return { sum: 0 }; }",
+				"graduated": true
+			}
+		}
+	}`
+	if err := json.Unmarshal([]byte(raw), &modern); err != nil {
+		t.Fatalf("unmarshal modern HarnessTree: %v", err)
+	}
+	tool, ok := modern.CustomTools["csv_sum"]
+	if !ok || !tool.Graduated || tool.Description != "Sum CSV numeric column" {
+		t.Errorf("unexpected decoded customTool: ok=%v tool=%+v", ok, tool)
 	}
 }

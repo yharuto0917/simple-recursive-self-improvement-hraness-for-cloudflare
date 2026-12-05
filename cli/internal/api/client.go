@@ -47,6 +47,14 @@ type ListLibraryOptions struct {
 	Limit int
 }
 
+// ListToolCandidatesOptions configures query parameters for GET /domains/:domain/tools/candidates.
+type ListToolCandidatesOptions struct {
+	// MinSuccesses bounds minimum success invocations (1..100). Zero omits the parameter (server default: 3).
+	MinSuccesses int
+	// MaxFailureRate bounds maximum failure rate (0.0..1.0). Nil omits the parameter (server default: 0.2).
+	MaxFailureRate *float64
+}
+
 type clientOptions struct {
 	httpClient *http.Client
 	hasTimeout bool
@@ -71,7 +79,7 @@ func WithTimeout(d time.Duration) ClientOption {
 	}
 }
 
-// Client calls the 7 Harness2 Workers HTTP API endpoints.
+// Client calls the Harness2 Workers HTTP API endpoints.
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
@@ -127,7 +135,9 @@ type apiResponse interface {
 		RunDetailResponse |
 		HarnessResponse |
 		LibraryResponse |
-		DomainConfigResponse
+		DomainConfigResponse |
+		ToolCandidatesResponse |
+		MarkToolGraduatedResponse
 }
 
 func doJSON[Res apiResponse](
@@ -332,4 +342,45 @@ func (c *Client) PatchConfig(ctx context.Context, domain string, req ConfigPatch
 	}
 	path := fmt.Sprintf("/domains/%s/config", url.PathEscape(domain))
 	return doJSON[DomainConfigResponse](c, ctx, http.MethodPatch, path, nil, body)
+}
+
+// ListToolCandidates calls GET /domains/:domain/tools/candidates.
+func (c *Client) ListToolCandidates(ctx context.Context, domain string, opts ListToolCandidatesOptions) (ToolCandidatesResponse, error) {
+	if err := ValidateDomain(domain); err != nil {
+		return ToolCandidatesResponse{}, err
+	}
+	query := url.Values{}
+	if opts.MinSuccesses != 0 {
+		if err := ValidateMinSuccesses(opts.MinSuccesses); err != nil {
+			return ToolCandidatesResponse{}, err
+		}
+		query.Set("minSuccesses", strconv.Itoa(opts.MinSuccesses))
+	}
+	if opts.MaxFailureRate != nil {
+		if err := ValidateMaxFailureRate(*opts.MaxFailureRate); err != nil {
+			return ToolCandidatesResponse{}, err
+		}
+		query.Set("maxFailureRate", strconv.FormatFloat(*opts.MaxFailureRate, 'f', -1, 64))
+	}
+	path := fmt.Sprintf("/domains/%s/tools/candidates", url.PathEscape(domain))
+	return doJSON[ToolCandidatesResponse](c, ctx, http.MethodGet, path, query, nil)
+}
+
+// MarkToolGraduated calls POST /domains/:domain/tools/:toolName/mark-graduated.
+func (c *Client) MarkToolGraduated(ctx context.Context, domain string, toolName string, req MarkToolGraduatedRequest) (MarkToolGraduatedResponse, error) {
+	if err := ValidateDomain(domain); err != nil {
+		return MarkToolGraduatedResponse{}, err
+	}
+	if err := ValidateToolName(toolName); err != nil {
+		return MarkToolGraduatedResponse{}, err
+	}
+	if err := ValidateMarkToolGraduatedRequest(req); err != nil {
+		return MarkToolGraduatedResponse{}, err
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return MarkToolGraduatedResponse{}, fmt.Errorf("encode mark-graduated request: %w", err)
+	}
+	path := fmt.Sprintf("/domains/%s/tools/%s/mark-graduated", url.PathEscape(domain), url.PathEscape(toolName))
+	return doJSON[MarkToolGraduatedResponse](c, ctx, http.MethodPost, path, nil, body)
 }

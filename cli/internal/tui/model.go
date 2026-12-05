@@ -18,6 +18,7 @@ const (
 	errKeyRuns    = "runs"
 	errKeyDetail  = "detail"
 	errKeyHarness = "harness"
+	errKeyTools   = "tools"
 	errKeyLibrary = "library"
 	errKeyConfig  = "config"
 )
@@ -27,6 +28,7 @@ var errKeyOrder = [...]string{
 	errKeyRuns,
 	errKeyDetail,
 	errKeyHarness,
+	errKeyTools,
 	errKeyLibrary,
 	errKeyConfig,
 }
@@ -70,6 +72,7 @@ type Model struct {
 	runsSeq        uint64
 	runDetailSeq   uint64
 	harnessSeq     uint64
+	toolsSeq       uint64
 	librarySeq     uint64
 	configSeq      uint64
 	configPatchSeq uint64
@@ -127,6 +130,7 @@ func NewModel(client Client, opts Options) Model {
 		// Pre-allocate initial request sequence numbers here because Init has a value receiver.
 		runsSeq:    1,
 		harnessSeq: 1,
+		toolsSeq:   1,
 		librarySeq: 1,
 		configSeq:  1,
 	}
@@ -188,6 +192,7 @@ func (m Model) Init() tea.Cmd {
 		tea.RequestBackgroundColor,
 		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
 		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+		fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
 	}
@@ -241,6 +246,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case harnessLoadedMsg:
 		return m.handleHarnessLoaded(msg)
+
+	case toolCandidatesLoadedMsg:
+		return m.handleToolCandidatesLoaded(msg)
 
 	case libraryLoadedMsg:
 		return m.handleLibraryLoaded(msg)
@@ -460,10 +468,12 @@ func (m Model) handleRunsLoaded(msg runsLoadedMsg) (tea.Model, tea.Cmd) {
 		m.spinnerActive = false
 		if m.client != nil {
 			m.harnessSeq++
+			m.toolsSeq++
 			m.librarySeq++
 			cmds = append(
 				cmds,
 				fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+				fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 				fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 			)
 		}
@@ -525,6 +535,20 @@ func (m Model) handleHarnessLoaded(msg harnessLoadedMsg) (tea.Model, tea.Cmd) {
 	m.clearError(errKeyHarness)
 	m.lastUpdated = msg.loadedAt
 	m.harnessTab.SetData(msg.resp)
+	return m, nil
+}
+
+func (m Model) handleToolCandidatesLoaded(msg toolCandidatesLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.toolsSeq {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.setError(errKeyTools, msg.err.Error())
+		return m, nil
+	}
+	m.clearError(errKeyTools)
+	m.lastUpdated = msg.loadedAt
+	m.harnessTab.SetToolCandidates(msg.resp)
 	return m, nil
 }
 
@@ -704,12 +728,14 @@ func (m Model) triggerManualRefresh() (tea.Model, tea.Cmd) {
 	m.clearAllErrors()
 	m.runsSeq++
 	m.harnessSeq++
+	m.toolsSeq++
 	m.librarySeq++
 	m.configSeq++
 
 	cmds := []tea.Cmd{
 		fetchRunsCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.runsSeq, m.now),
 		fetchHarnessCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.harnessSeq, m.now),
+		fetchToolCandidatesCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.toolsSeq, m.now),
 		fetchLibraryCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.librarySeq, m.now),
 		fetchConfigCmd(m.baseCtx, m.opts.RequestTimeout, m.client, m.opts.Domain, m.configSeq, m.now),
 	}

@@ -113,6 +113,26 @@ export function initializeAgentSchemaAndSeed(sql: SqlQueryFn, nowIso: string): b
     )
   `;
 
+  sql`
+    CREATE TABLE IF NOT EXISTS custom_tool_invocations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+      tool_name TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      args_json TEXT NOT NULL,
+      ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+      output_json TEXT,
+      error TEXT,
+      duration_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `;
+
+  sql`
+    CREATE INDEX IF NOT EXISTS idx_custom_tool_invocations_lookup
+      ON custom_tool_invocations(tool_name, code_hash, id DESC)
+  `;
+
   const versionCountRows = sql<CountRow>`
     SELECT COUNT(*) AS count FROM harness_versions
   `;

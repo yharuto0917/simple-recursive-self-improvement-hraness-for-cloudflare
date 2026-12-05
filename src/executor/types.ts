@@ -1,6 +1,8 @@
 import type { Content, FunctionDeclaration } from "@google/genai";
 import type { HarnessTree, ToolName } from "../harness";
 import type { LlmClient, TokenUsage, TokenUsageSummary } from "../llm";
+import type { CustomToolSandboxRunner } from "../sandbox/types";
+import type { StaticCustomTool } from "../tools/types";
 
 export type RolloutStatus =
   | "submitted"
@@ -23,12 +25,23 @@ export interface RolloutArtifactMetadata {
   readonly sha256: string;
 }
 
+export interface CustomToolInvocationRecord {
+  readonly toolName: string;
+  readonly codeHash: string;
+  readonly argsJson: string;
+  readonly ok: boolean;
+  readonly outputJson?: string;
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
 export interface RolloutResult {
   readonly status: RolloutStatus;
   readonly submitted: boolean;
   readonly finalSummary: string | null;
   readonly artifacts: Readonly<Record<string, string>>;
   readonly artifactMetadata?: Readonly<Record<string, RolloutArtifactMetadata>>;
+  readonly customToolInvocations?: readonly CustomToolInvocationRecord[];
   readonly trajectory: string;
   readonly metrics: RolloutMetrics;
 }
@@ -61,6 +74,8 @@ export interface RunRolloutParams {
   readonly inlineInputOptions?: InlineInputOptions;
   readonly systemInstructionOverride?: string;
   readonly toolsOverride?: readonly FunctionDeclaration[];
+  readonly sandboxRunner?: CustomToolSandboxRunner;
+  readonly staticTools?: Readonly<Record<string, StaticCustomTool>>;
 }
 
 export const SHORT_TERM_MEMORY_LIMITS = Object.freeze({
@@ -91,6 +106,9 @@ export const EXECUTOR_LIMITS = Object.freeze({
   EVENT_OBSERVATION_HEAD_CHARS: 1_200,
   EVENT_OBSERVATION_TAIL_CHARS: 200,
   EVENT_MAX_ERROR_CHARS: 1_000,
+  MAX_CUSTOM_TOOL_INVOCATIONS_PER_ROLLOUT: 20,
+  MAX_CUSTOM_TOOL_SAMPLE_CHARS: 4_000,
+  MAX_CUSTOM_TOOL_OUTPUT_CHARS: 20_000,
 } as const);
 
 export type CompactionPhase = "none" | "phase_a" | "phase_b";

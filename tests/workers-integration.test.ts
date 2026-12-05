@@ -8,11 +8,19 @@ import type {
   EnqueueTaskResponse,
   GetHarnessResponse,
   GetLibraryResponse,
+  GetToolCandidatesResponse,
   ListRunsResponse,
   RunDetailResponse,
   RunSummary,
 } from "../src/agent";
-import { createInitialHarness, diffHarnesses } from "../src/harness";
+import type { CustomToolInvocationRecord } from "../src/executor/types";
+import {
+  computeSha256Hex,
+  createInitialHarness,
+  diffHarnesses,
+  type HarnessTree,
+  validateHarness,
+} from "../src/harness";
 import type {
   ComposeResult,
   LibraryEntryInput,
@@ -2215,5 +2223,573 @@ describe("9. Post-eviction automatic recovery via onStart()", () => {
     expect(instances).toHaveLength(1);
     await instances[0]?.waitForStatus("complete");
     expect(done.status).toBe("completed");
+  });
+});
+
+interface MarkGraduatedHttpResponse {
+  readonly domain: string;
+  readonly toolName: string;
+  readonly previousVersion: number;
+  readonly newVersion: number;
+  readonly graduatedAt: string;
+}
+
+function makeHarnessWithCustomTools(
+  base: HarnessTree,
+  tools: Readonly<
+    Record<
+      string,
+      { readonly description: string; readonly argsSchema: string; readonly code: string }
+    >
+  >,
+): HarnessTree {
+  const toolLines = Object.entries(tools)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, tool]) => `- \`${name}\`: ${tool.description}`)
+    .join("\n");
+  const candidate: HarnessTree = {
+    system: `${base.system}\n\n## Custom Tool Triggers\n${toolLines}`,
+    skills: base.skills,
+    hooks: base.hooks,
+    customTools: tools,
+  };
+  const validation = validateHarness(candidate);
+  if (!validation.ok) {
+    throw new Error(`Invalid test custom-tool harness: ${JSON.stringify(validation.issues)}`);
+  }
+  return candidate;
+}
+
+describe("10. Custom tool invocations, graduation candidates, and mark-graduated API", () => {
+  async function installBypassedWorkflowMock(
+    introspector: Awaited<ReturnType<typeof introspectWorkflow>>,
+    baseHarness: HarnessTree,
+  ): Promise<void> {
+    const emptyDiff = diffHarnesses(baseHarness, baseHarness);
+    const bypassedRollout = makeRolloutResult(
+      "Bypassed rollout",
+      createEmptyTokenUsageSummary(),
+      {},
+    );
+    const bypassedInvPropose: ProposeResult = {
+      role: "INV",
+      hypothesis: "Bypassed INV proposal.",
+      harness: baseHarness,
+      diff: emptyDiff,
+      attempts: 0,
+      fallbackUsed: false,
+      validationIssues: [],
+      tokenUsage: createEmptyTokenUsageSummary(),
+    };
+    const bypassedDomPropose: ProposeResult = {
+      ...bypassedInvPropose,
+      role: "DOM",
+      hypothesis: "Bypassed DOM proposal.",
+    };
+    const bypassedCompose = createSkippedComposeResult(baseHarness);
+
+    await introspector.modifyAll(async (m) => {
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.BASE_ROLLOUT }, bypassedRollout);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.PROPOSE_INV }, bypassedInvPropose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.PROPOSE_DOM }, bypassedDomPropose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMPOSE }, bypassedCompose);
+      await m.mockStepResult({ name: WORKFLOW_STEP_NAMES.COMMIT }, { skipped: true });
+      await m.mockStepResult({ name: "__agent_reportComplete_0" }, { skipped: true });
+    });
+  }
+
+  it("validates query params, path params, request bodies, and methods on tools endpoints", async () => {
+    const domain = uniqueDomain("tools-validation");
+
+    // Empty domain returns empty candidates list
+    const initial = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates`,
+    );
+    expect(initial.res.status).toBe(200);
+    expect(initial.body).toEqual({ domain, candidates: [] });
+
+    // Method not allowed checks
+    const badCandMethod = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/candidates`,
+      {},
+    );
+    expect(badCandMethod.res.status).toBe(405);
+    expect(badCandMethod.res.headers.get("allow")).toBe("GET");
+
+    const badGradMethod = await fetchJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/csv_sum/mark-graduated`,
+    );
+    expect(badGradMethod.res.status).toBe(405);
+    expect(badGradMethod.res.headers.get("allow")).toBe("POST");
+
+    // Query parameter validation
+    const badMinSuccesses = await fetchJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/candidates?minSuccesses=0`,
+    );
+    expect(badMinSuccesses.res.status).toBe(400);
+    expect(badMinSuccesses.body.error.code).toBe("INVALID_REQUEST");
+
+    const badFailureRate = await fetchJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/candidates?maxFailureRate=1.5`,
+    );
+    expect(badFailureRate.res.status).toBe(400);
+    expect(badFailureRate.body.error.code).toBe("INVALID_REQUEST");
+
+    // Reserved & malformed tool names
+    const reservedTool = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/registry/mark-graduated`,
+      { expectedCodeHash: "a".repeat(64) },
+    );
+    expect(reservedTool.res.status).toBe(400);
+    expect(reservedTool.body.error.code).toBe("INVALID_REQUEST");
+
+    const badHash = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/csv_sum/mark-graduated`,
+      { expectedCodeHash: "not-a-sha256" },
+    );
+    expect(badHash.res.status).toBe(400);
+    expect(badHash.body.error.code).toBe("INVALID_REQUEST");
+
+    const badPrUrl = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/csv_sum/mark-graduated`,
+      { expectedCodeHash: "a".repeat(64), prUrl: "ftp://example.com/pr/1" },
+    );
+    expect(badPrUrl.res.status).toBe(400);
+    expect(badPrUrl.body.error.code).toBe("INVALID_REQUEST");
+
+    const userinfoPrUrl = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/csv_sum/mark-graduated`,
+      {
+        expectedCodeHash: "a".repeat(64),
+        prUrl: "https://user:secret@github.com/example/repo/pull/1",
+      },
+    );
+    expect(userinfoPrUrl.res.status).toBe(400);
+    expect(userinfoPrUrl.body.error.code).toBe("INVALID_REQUEST");
+
+    // Non-existent tool -> 404 TOOL_NOT_FOUND
+    const missingTool = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/csv_sum/mark-graduated`,
+      { expectedCodeHash: "a".repeat(64) },
+    );
+    expect(missingTool.res.status).toBe(404);
+    expect(missingTool.body.error.code).toBe("TOOL_NOT_FOUND");
+  });
+
+  it("records custom_tool_invocations, prunes to 50 per tool+codeHash, and filters graduation candidates", async () => {
+    const domain = uniqueDomain("tools-candidates");
+    const geminiMock = installKeepBaseGeminiMock();
+
+    // Seed v1 and also verify legacy harness JSON without customTools deserializes safely
+    const stub = getDomainStub(domain);
+    const seedHarnessRes = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(seedHarnessRes.res.status).toBe(200);
+    const v1Harness = seedHarnessRes.body.current.harness;
+
+    await runInDurableObject(stub, (_instance, state) => {
+      const legacyJson = JSON.stringify({
+        system: v1Harness.system,
+        skills: v1Harness.skills,
+        hooks: v1Harness.hooks,
+      });
+      state.storage.sql.exec(
+        "UPDATE harness_versions SET harness_json = ? WHERE version = 1",
+        legacyJson,
+      );
+    });
+    const legacyRead = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(legacyRead.res.status).toBe(200);
+    expect(legacyRead.body.current.harness.customTools).toEqual({});
+
+    const csvSumCode =
+      "export function run(args) { return { sum: Number(args.a) + Number(args.b) }; }";
+    const hurtToolCode = "export function run(args) { return { value: args.x }; }";
+    const csvSumHash = computeSha256Hex(csvSumCode);
+    const hurtToolHash = computeSha256Hex(hurtToolCode);
+
+    const v2Harness = makeHarnessWithCustomTools(v1Harness, {
+      csv_sum: {
+        description: "Sum two numeric values.",
+        argsSchema: '{"a": "number", "b": "number"}',
+        code: csvSumCode,
+      },
+      flaky_helper: {
+        description: "Helper later marked hurt.",
+        argsSchema: '{"x": "string"}',
+        code: hurtToolCode,
+      },
+    });
+    const v2Diff = diffHarnesses(v1Harness, v2Harness);
+
+    // Run 1: adopt v2 with helped attribution for both tools + 55 invocations for csv_sum to test pruning
+    await using introspector1 = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await installBypassedWorkflowMock(introspector1, v1Harness);
+
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "tools-adopt-1",
+      prompt: "Adopt custom tools and exercise invocations",
+      files: {},
+    });
+    expect(post1.res.status).toBe(202);
+    const run1Id = post1.body.runId;
+    const instances1 = await introspector1.get();
+    await instances1[0]?.waitForStatus("complete");
+    expect(geminiMock.requests).toHaveLength(0);
+
+    // Build 55 invocations for csv_sum:
+    // - 52 successes (including 1 invalid-JSON outputJson row near the end that must be skipped in samples)
+    // - 3 failures (after pruning to latest 50, failure rate = 3/50 = 0.06 <= 0.2)
+    const run1Invocations: CustomToolInvocationRecord[] = [];
+    for (let i = 1; i <= 50; i += 1) {
+      run1Invocations.push({
+        toolName: "csv_sum",
+        codeHash: csvSumHash,
+        argsJson: JSON.stringify({ a: i, b: 1 }),
+        ok: true,
+        outputJson: JSON.stringify({ sum: i + 1 }),
+        durationMs: 10,
+      });
+    }
+    // 3 failures
+    for (let i = 1; i <= 3; i += 1) {
+      run1Invocations.push({
+        toolName: "csv_sum",
+        codeHash: csvSumHash,
+        argsJson: JSON.stringify({ a: "bad", b: i }),
+        ok: false,
+        error: "NaN input",
+        durationMs: 20,
+      });
+    }
+    // 1 success with malformed outputJson (must be skipped when assembling samples)
+    run1Invocations.push({
+      toolName: "csv_sum",
+      codeHash: csvSumHash,
+      argsJson: JSON.stringify({ a: 99, b: 1 }),
+      ok: true,
+      outputJson: "{truncated-invalid-json",
+      durationMs: 10,
+    });
+    // 1 final valid success (newest sample)
+    run1Invocations.push({
+      toolName: "csv_sum",
+      codeHash: csvSumHash,
+      argsJson: JSON.stringify({ a: 100, b: 5 }),
+      ok: true,
+      outputJson: JSON.stringify({ sum: 105 }),
+      durationMs: 30,
+    });
+    // 4 successes for flaky_helper
+    for (let i = 1; i <= 4; i += 1) {
+      run1Invocations.push({
+        toolName: "flaky_helper",
+        codeHash: hurtToolHash,
+        argsJson: JSON.stringify({ x: `v${i}` }),
+        ok: true,
+        outputJson: JSON.stringify({ value: `v${i}` }),
+        durationMs: 5,
+      });
+    }
+
+    const agent = await getAgentByName(env.DOMAIN_HARNESS_AGENT, domain);
+    const usage = makeTokenUsageSummary({
+      promptTokens: 100,
+      cachedContentTokens: 0,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      llmCalls: 1,
+      cacheHitCalls: 0,
+    });
+    await agent.saveRunStep(
+      run1Id,
+      "final-rollout",
+      makeRolloutResult("Adopted custom tools", usage, { "out.md": "ok" }, run1Invocations),
+    );
+
+    const run1Reflection: ReflectOutput = {
+      adoptCandidate: true,
+      adoptReasoning: "Both tools helped solve the task cleanly.",
+      attributions: [
+        {
+          changeId: "tool:csv_sum",
+          verdict: "helped",
+          observation: "Accurate arithmetic via sandbox.",
+        },
+        {
+          changeId: "tool:flaky_helper",
+          verdict: "helped",
+          observation: "Initially helpful.",
+        },
+      ],
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    };
+
+    const commit1 = await agent.commitRunResult(run1Id, {
+      decision: "adopt",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "final-rollout",
+      candidateHarness: v2Harness,
+      diff: v2Diff,
+      reflection: run1Reflection,
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+    expect(commit1).toEqual({ committed: true, alreadyCompleted: false, finalHarnessVersion: 2 });
+
+    // Verify 50-row pruning in SQLite for csv_sum
+    const prunedCount = await runInDurableObject(stub, (_instance, state) => {
+      const rows = state.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS count FROM custom_tool_invocations WHERE tool_name = ? AND code_hash = ?",
+          "csv_sum",
+          csvSumHash,
+        )
+        .toArray();
+      return Number(rows[0]?.count ?? 0);
+    });
+    expect(prunedCount).toBe(50);
+
+    // Run 2: record a "hurt" reflection for tool:flaky_helper -> must disqualify flaky_helper
+    const post2 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "tools-hurt-2",
+      prompt: "Second run hurts flaky_helper",
+      files: {},
+    });
+    expect(post2.res.status).toBe(202);
+    const run2Id = post2.body.runId;
+    const instances2 = await introspector1.get();
+    await instances2[instances2.length - 1]?.waitForStatus("complete");
+
+    await agent.saveRunStep(run2Id, "base-rollout", makeRolloutResult("Base ok", usage));
+    const run2Reflection: ReflectOutput = {
+      adoptCandidate: false,
+      adoptReasoning: "flaky_helper caused regressions.",
+      attributions: [
+        {
+          changeId: "tool:flaky_helper",
+          verdict: "hurt",
+          observation: "Produced misleading output.",
+        },
+      ],
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    };
+    await agent.commitRunResult(run2Id, {
+      decision: "rollback",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "base-rollout",
+      candidateHarness: null,
+      diff: null,
+      reflection: run2Reflection,
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    // GET /tools/candidates: csv_sum qualifies; flaky_helper excluded due to hurt reflection
+    const candidatesRes = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates`,
+    );
+    expect(candidatesRes.res.status).toBe(200);
+    expect(candidatesRes.body.domain).toBe(domain);
+    expect(candidatesRes.body.candidates).toHaveLength(1);
+
+    const candidate = candidatesRes.body.candidates[0];
+    expect(candidate?.name).toBe("csv_sum");
+    expect(candidate?.codeHash).toBe(csvSumHash);
+    expect(candidate?.stats).toEqual({
+      totalCalls: 50,
+      successCalls: 47,
+      failureCalls: 3,
+      avgDurationMs: 11,
+      helpedRuns: 1,
+    });
+    // Up to 5 valid JSON samples ordered newest first, skipping the invalid JSON output row
+    expect(candidate?.samples).toHaveLength(5);
+    expect(candidate?.samples[0]?.argsJson).toBe(JSON.stringify({ a: 100, b: 5 }));
+    expect(candidate?.samples[0]?.outputJson).toBe(JSON.stringify({ sum: 105 }));
+    expect(candidate?.samples[1]?.argsJson).toBe(JSON.stringify({ a: 50, b: 1 }));
+    for (const sample of candidate?.samples ?? []) {
+      expect(() => JSON.parse(sample.argsJson)).not.toThrow();
+      expect(() => JSON.parse(sample.outputJson)).not.toThrow();
+      expect(sample.runId).toBe(run1Id);
+      expect(sample.createdAt).toMatch(ISO_UTC_REGEX);
+    }
+
+    // maxFailureRate=0 excludes csv_sum (failure rate 3/50 = 0.06 > 0)
+    const zeroFailureRes = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates?maxFailureRate=0`,
+    );
+    expect(zeroFailureRes.res.status).toBe(200);
+    expect(zeroFailureRes.body.candidates).toEqual([]);
+
+    // minSuccesses=48 excludes csv_sum (successCalls = 47)
+    const highMinRes = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates?minSuccesses=48`,
+    );
+    expect(highMinRes.res.status).toBe(200);
+    expect(highMinRes.body.candidates).toEqual([]);
+  });
+
+  it("handles mark-graduated conflicts (codeHash mismatch, running run), keep-custom-tool, and default removal", async () => {
+    const domain = uniqueDomain("tools-mark-graduated");
+    const geminiMock = installKeepBaseGeminiMock();
+    const seedRes = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    const v1Harness = seedRes.body.current.harness;
+    await using introspector = await introspectWorkflow(env.HARNESS_WORKFLOW);
+    await installBypassedWorkflowMock(introspector, v1Harness);
+
+    const toolCode = "export function run(args) { return { doubled: Number(args.n) * 2 }; }";
+    const toolHash = computeSha256Hex(toolCode);
+    const v2Harness = makeHarnessWithCustomTools(v1Harness, {
+      double_num: {
+        description: "Double a number.",
+        argsSchema: '{"n": "number"}',
+        code: toolCode,
+      },
+    });
+    const v2Diff = diffHarnesses(v1Harness, v2Harness);
+
+    // Enqueue Run 1 -> while running, mark-graduated MUST return 409 CONFLICT
+    const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
+      taskId: "tools-grad-run-1",
+      prompt: "Adopt double_num",
+      files: {},
+    });
+    expect(post1.res.status).toBe(202);
+    const run1Id = post1.body.runId;
+    const instances = await introspector.get();
+    await instances[0]?.waitForStatus("complete");
+    expect(geminiMock.requests).toHaveLength(0);
+
+    const conflictWhileRunning = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      { expectedCodeHash: toolHash },
+    );
+    expect(conflictWhileRunning.res.status).toBe(409);
+    expect(conflictWhileRunning.body.error.code).toBe("CONFLICT");
+
+    // Commit Run 1 adopting v2 with 3 successes and helped reflection
+    const agent = await getAgentByName(env.DOMAIN_HARNESS_AGENT, domain);
+    const usage = makeTokenUsageSummary({
+      promptTokens: 100,
+      cachedContentTokens: 0,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      llmCalls: 1,
+      cacheHitCalls: 0,
+    });
+    await agent.saveRunStep(
+      run1Id,
+      "final-rollout",
+      makeRolloutResult(
+        "Adopted double_num",
+        usage,
+        { "out.md": "ok" },
+        [1, 2, 3].map((n) => ({
+          toolName: "double_num",
+          codeHash: toolHash,
+          argsJson: JSON.stringify({ n }),
+          ok: true,
+          outputJson: JSON.stringify({ doubled: n * 2 }),
+          durationMs: 12,
+        })),
+      ),
+    );
+    await agent.commitRunResult(run1Id, {
+      decision: "adopt",
+      composeDecision: "ADOPT_INV",
+      deliverableStepName: "final-rollout",
+      candidateHarness: v2Harness,
+      diff: v2Diff,
+      reflection: {
+        adoptCandidate: true,
+        adoptReasoning: "double_num helped.",
+        attributions: [
+          { changeId: "tool:double_num", verdict: "helped", observation: "Exact math." },
+        ],
+        libraryAction: "NO_ENTRY",
+        libraryEntry: null,
+      },
+      libraryAction: "NO_ENTRY",
+      libraryEntry: null,
+    });
+
+    // Wrong expectedCodeHash -> 409 CONFLICT
+    const wrongHash = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      { expectedCodeHash: "0".repeat(64) },
+    );
+    expect(wrongHash.res.status).toBe(409);
+    expect(wrongHash.body.error.code).toBe("CONFLICT");
+
+    // Keep custom tool with graduated: true -> bumps v2 -> v3
+    const keepGradRes = await postJson<MarkGraduatedHttpResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      {
+        expectedCodeHash: toolHash,
+        prUrl: "https://github.com/example/repo/pull/42",
+        removeFromCustomTools: false,
+      },
+    );
+    expect(keepGradRes.res.status).toBe(200);
+    expect(keepGradRes.body.domain).toBe(domain);
+    expect(keepGradRes.body.toolName).toBe("double_num");
+    expect(keepGradRes.body.previousVersion).toBe(2);
+    expect(keepGradRes.body.newVersion).toBe(3);
+    expect(keepGradRes.body.graduatedAt).toMatch(ISO_UTC_REGEX);
+
+    const v3Res = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(v3Res.body.current.version).toBe(3);
+    expect(v3Res.body.current.harness.customTools?.double_num?.graduated).toBe(true);
+    expect(v3Res.body.current.editsMd).toContain("https://github.com/example/repo/pull/42");
+    expect(v3Res.body.current.edits.some((e) => e.changeId === "tool:double_num")).toBe(true);
+
+    // Graduated tool must no longer appear in GET /tools/candidates
+    const afterKeepCandidates = await fetchJson<GetToolCandidatesResponse>(
+      `/domains/${domain}/tools/candidates`,
+    );
+    expect(afterKeepCandidates.res.status).toBe(200);
+    expect(afterKeepCandidates.body.candidates).toEqual([]);
+
+    // Repeated removeFromCustomTools: false on an already-graduated tool -> 409 CONFLICT (no spurious version bump)
+    const duplicateKeepGradRes = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      {
+        expectedCodeHash: toolHash,
+        removeFromCustomTools: false,
+      },
+    );
+    expect(duplicateKeepGradRes.res.status).toBe(409);
+    expect(duplicateKeepGradRes.body.error.code).toBe("CONFLICT");
+
+    const stillV3Res = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(stillV3Res.body.current.version).toBe(3);
+
+    // Default removeFromCustomTools (true) -> bumps v3 -> v4 and removes tool from customTools
+    const removeGradRes = await postJson<MarkGraduatedHttpResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      { expectedCodeHash: toolHash },
+    );
+    expect(removeGradRes.res.status).toBe(200);
+    expect(removeGradRes.body.previousVersion).toBe(3);
+    expect(removeGradRes.body.newVersion).toBe(4);
+
+    const v4Res = await fetchJson<GetHarnessResponse>(`/domains/${domain}/harness`);
+    expect(v4Res.body.current.version).toBe(4);
+    expect(v4Res.body.current.harness.customTools?.double_num).toBeUndefined();
+    expect(
+      v4Res.body.current.edits.some(
+        (e) => e.changeId === "tool:double_num" && e.kind === "removed",
+      ),
+    ).toBe(true);
+
+    // Marking an already-removed tool returns 404 TOOL_NOT_FOUND
+    const secondRemove = await postJson<ApiErrorResponse>(
+      `/domains/${domain}/tools/double_num/mark-graduated`,
+      { expectedCodeHash: toolHash },
+    );
+    expect(secondRemove.res.status).toBe(404);
+    expect(secondRemove.body.error.code).toBe("TOOL_NOT_FOUND");
   });
 });

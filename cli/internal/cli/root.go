@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -135,6 +136,9 @@ type TUILaunchOptions struct {
 // TUILauncher starts the interactive TUI dashboard without importing internal/tui from internal/cli.
 type TUILauncher func(ctx context.Context, client *api.Client, opts TUILaunchOptions) error
 
+// CommandRunner executes an external process (without invoking a shell) in dir and returns combined output.
+type CommandRunner func(ctx context.Context, dir string, stdin io.Reader, name string, args ...string) ([]byte, error)
+
 // Dependencies holds injectable external hooks for deterministic CLI execution and testing.
 type Dependencies struct {
 	Stdin        io.Reader
@@ -146,6 +150,7 @@ type Dependencies struct {
 	Sleep        func(context.Context, time.Duration) error
 	IsTerminal   func() bool
 	LaunchTUI    TUILauncher
+	RunCommand   CommandRunner
 	Theme        *render.Theme
 	PollInterval time.Duration
 }
@@ -182,7 +187,21 @@ func (d Dependencies) withDefaults() Dependencies {
 	if out.PollInterval <= 0 {
 		out.PollInterval = DefaultPollInterval
 	}
+	if out.RunCommand == nil {
+		out.RunCommand = defaultCommandRunner
+	}
 	return out
+}
+
+func defaultCommandRunner(ctx context.Context, dir string, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	return cmd.CombinedOutput()
 }
 
 func defaultSleep(ctx context.Context, d time.Duration) error {
@@ -326,7 +345,7 @@ func exactArgs(n int) cobra.PositionalArgs {
 	}
 }
 
-// NewRootCmd constructs the cf-rsi-harness Cobra command tree with all 6 subcommands.
+// NewRootCmd constructs the cf-rsi-harness Cobra command tree with all 7 subcommands.
 func NewRootCmd(deps Dependencies) *cobra.Command {
 	resolved := deps.withDefaults()
 	flags := &globalFlagValues{
@@ -371,6 +390,7 @@ func NewRootCmd(deps Dependencies) *cobra.Command {
 		newHarnessCmd(r),
 		newLibraryCmd(r),
 		newConfigCmd(r),
+		newToolsCmd(r),
 		newTUICmd(r),
 	)
 

@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_CONSTANTS } from "../src/agent/types";
-import { DEFAULT_ROLLOUT_MAX_DURATION_MS, type RolloutResult } from "../src/executor";
+import {
+  DEFAULT_ROLLOUT_MAX_DURATION_MS,
+  EXECUTOR_FUNCTION_DECLARATIONS,
+  type RolloutResult,
+} from "../src/executor";
 import {
   applyPatchAndValidate,
   createInitialHarness,
@@ -12,6 +16,7 @@ import {
   type ComposeResult,
   composeHarness,
   evaluateReflectGuards,
+  IMPROVER_FUNCTION_DECLARATIONS,
   createSkippedComposeResult as improverCreateSkippedComposeResult,
   type LibraryEntry,
   type LibraryEntryInput,
@@ -1317,5 +1322,34 @@ describe("isNonRetryableLlmError & formatWorkflowErrorMessage", () => {
     const formattedHuge = formatWorkflowErrorMessage(huge);
     expect(formattedHuge.length).toBe(WORKFLOW_STATE_LIMITS.MAX_ERROR_MESSAGE_CHARS);
     expect(formattedHuge.endsWith("...[truncated]")).toBe(true);
+  });
+});
+
+describe("customTools workflow state projection & unified tool declarations", () => {
+  it("omits customToolInvocations from projectRolloutForWorkflowState so Workflow step state stays compact", () => {
+    const rolloutWithInvocations: RolloutResult = {
+      ...makeRollout(),
+      customToolInvocations: [
+        {
+          toolName: "calc_sum",
+          codeHash: computeSha256Hex("export function run() { return 1; }"),
+          argsJson: '{"nums":[1,2,3]}',
+          ok: true,
+          outputJson: '{"sum":6}',
+          durationMs: 12,
+        },
+      ],
+    };
+
+    const projected = projectRolloutForWorkflowState(rolloutWithInvocations);
+    expect(projected.customToolInvocations).toBeUndefined();
+    expect("customToolInvocations" in projected).toBe(false);
+    expect(projected.submitted).toBe(true);
+  });
+
+  it("expands the unified declaration pool to 9 tools including run_custom_tool", () => {
+    const unified = [...EXECUTOR_FUNCTION_DECLARATIONS, ...IMPROVER_FUNCTION_DECLARATIONS];
+    expect(unified).toHaveLength(9);
+    expect(unified.map((d) => d.name)).toContain("run_custom_tool");
   });
 });

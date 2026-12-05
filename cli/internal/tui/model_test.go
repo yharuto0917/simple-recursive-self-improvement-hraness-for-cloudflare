@@ -25,23 +25,25 @@ func stripANSI(s string) string {
 type mockClient struct {
 	mu sync.Mutex
 
-	listRunsFn    func(ctx context.Context, domain string, opts api.ListRunsOptions) (api.RunListResponse, error)
-	getRunFn      func(ctx context.Context, domain string, runID string, opts api.GetRunOptions) (api.RunDetailResponse, error)
-	getHarnessFn  func(ctx context.Context, domain string, opts api.GetHarnessOptions) (api.HarnessResponse, error)
-	listLibraryFn func(ctx context.Context, domain string, opts api.ListLibraryOptions) (api.LibraryResponse, error)
-	getConfigFn   func(ctx context.Context, domain string) (api.DomainConfigResponse, error)
-	patchConfigFn func(ctx context.Context, domain string, req api.ConfigPatchRequest) (api.DomainConfigResponse, error)
+	listRunsFn           func(ctx context.Context, domain string, opts api.ListRunsOptions) (api.RunListResponse, error)
+	getRunFn             func(ctx context.Context, domain string, runID string, opts api.GetRunOptions) (api.RunDetailResponse, error)
+	getHarnessFn         func(ctx context.Context, domain string, opts api.GetHarnessOptions) (api.HarnessResponse, error)
+	listToolCandidatesFn func(ctx context.Context, domain string, opts api.ListToolCandidatesOptions) (api.ToolCandidatesResponse, error)
+	listLibraryFn        func(ctx context.Context, domain string, opts api.ListLibraryOptions) (api.LibraryResponse, error)
+	getConfigFn          func(ctx context.Context, domain string) (api.DomainConfigResponse, error)
+	patchConfigFn        func(ctx context.Context, domain string, req api.ConfigPatchRequest) (api.DomainConfigResponse, error)
 
-	listRunsCalls      int
-	getRunCalls        int
-	getRunIDs          []string
-	getRunIncludeSteps []bool
-	getHarnessCalls    int
-	getHarnessOpts     []api.GetHarnessOptions
-	listLibraryCalls   int
-	getConfigCalls     int
-	patchConfigCalls   int
-	patchReqs          []api.ConfigPatchRequest
+	listRunsCalls           int
+	getRunCalls             int
+	getRunIDs               []string
+	getRunIncludeSteps      []bool
+	getHarnessCalls         int
+	getHarnessOpts          []api.GetHarnessOptions
+	listToolCandidatesCalls int
+	listLibraryCalls        int
+	getConfigCalls          int
+	patchConfigCalls        int
+	patchReqs               []api.ConfigPatchRequest
 }
 
 func (c *mockClient) ListRuns(ctx context.Context, domain string, opts api.ListRunsOptions) (api.RunListResponse, error) {
@@ -78,6 +80,17 @@ func (c *mockClient) GetHarness(ctx context.Context, domain string, opts api.Get
 		return fn(ctx, domain, opts)
 	}
 	return api.HarnessResponse{Domain: domain}, nil
+}
+
+func (c *mockClient) ListToolCandidates(ctx context.Context, domain string, opts api.ListToolCandidatesOptions) (api.ToolCandidatesResponse, error) {
+	c.mu.Lock()
+	c.listToolCandidatesCalls++
+	fn := c.listToolCandidatesFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, domain, opts)
+	}
+	return api.ToolCandidatesResponse{Domain: domain}, nil
 }
 
 func (c *mockClient) ListLibrary(ctx context.Context, domain string, opts api.ListLibraryOptions) (api.LibraryResponse, error) {
@@ -630,6 +643,7 @@ func TestModelPollingReqSeqAndTerminalAutoRefresh(t *testing.T) {
 	mu.Unlock()
 
 	harnessBefore := client.getHarnessCalls
+	toolsBefore := client.listToolCandidatesCalls
 	libraryBefore := client.listLibraryCalls
 
 	var transitionCmds []tea.Cmd
@@ -670,6 +684,9 @@ func TestModelPollingReqSeqAndTerminalAutoRefresh(t *testing.T) {
 	}
 	if client.listLibraryCalls != libraryBefore+1 {
 		t.Fatalf("expected exactly 1 auto-refresh ListLibrary call on completion, got delta=%d", client.listLibraryCalls-libraryBefore)
+	}
+	if client.listToolCandidatesCalls != toolsBefore+1 {
+		t.Fatalf("expected exactly 1 auto-refresh ListToolCandidates call on completion, got delta=%d", client.listToolCandidatesCalls-toolsBefore)
 	}
 	if m.harnessTab.ActiveVersion() != 2 || m.libraryTab.Count() != 1 {
 		t.Fatalf("expected auto-refreshed harness v2 and library count 1, got v%d / %d", m.harnessTab.ActiveVersion(), m.libraryTab.Count())
@@ -884,9 +901,9 @@ func TestModelInitInitialRunIDAndViewportScrolling(t *testing.T) {
 	if m.runsTab.SelectedRunID() != run2ID {
 		t.Fatalf("expected InitialRunID %s selected after Init, got %s", run2ID, m.runsTab.SelectedRunID())
 	}
-	if client.listRunsCalls != 1 || client.getRunCalls != 1 || client.getHarnessCalls != 1 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
-		t.Fatalf("unexpected Init API calls: runs=%d detail=%d harness=%d lib=%d cfg=%d",
-			client.listRunsCalls, client.getRunCalls, client.getHarnessCalls, client.listLibraryCalls, client.getConfigCalls)
+	if client.listRunsCalls != 1 || client.getRunCalls != 1 || client.getHarnessCalls != 1 || client.listToolCandidatesCalls != 1 || client.listLibraryCalls != 1 || client.getConfigCalls != 1 {
+		t.Fatalf("unexpected Init API calls: runs=%d detail=%d harness=%d tools=%d lib=%d cfg=%d",
+			client.listRunsCalls, client.getRunCalls, client.getHarnessCalls, client.listToolCandidatesCalls, client.listLibraryCalls, client.getConfigCalls)
 	}
 	if len(client.getHarnessOpts) == 0 || !client.getHarnessOpts[0].IncludeHarness {
 		t.Fatalf("expected initial GetHarness to set IncludeHarness=true")
@@ -1056,5 +1073,109 @@ func TestRunProgramExternalParentCancelCancelsAPIAndProgram(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("expected in-flight API ctx to be canceled on parent cancel")
+	}
+}
+
+func TestModelToolsSubTabNavigationReqSeqAndErrorIsolation(t *testing.T) {
+	toolCode := "export function run(args) {\n  return { ok: Boolean(args) };\n}"
+	toolHash := api.ComputeCodeHash(toolCode)
+
+	client := &mockClient{
+		getHarnessFn: func(_ context.Context, domain string, _ api.GetHarnessOptions) (api.HarnessResponse, error) {
+			tree := api.HarnessTree{
+				System: "Use csv_sum tool.",
+				Skills: map[string]api.HarnessSkill{},
+				Hooks:  []api.HarnessHook{},
+				CustomTools: map[string]api.HarnessCustomTool{
+					"csv_sum": {
+						Description: "Sum numeric CSV values",
+						ArgsSchema:  `{"values":"number[]"}`,
+						Code:        toolCode,
+					},
+				},
+			}
+			return api.HarnessResponse{
+				Domain:        domain,
+				TotalVersions: 1,
+				Current:       api.CurrentHarnessInfo{Version: 1, Harness: tree},
+				Versions:      []api.HarnessVersionSummary{{Version: 1, IsActive: true, Harness: &tree, CreatedAt: "2026-12-05T01:00:00Z"}},
+			}, nil
+		},
+		listToolCandidatesFn: func(_ context.Context, domain string, _ api.ListToolCandidatesOptions) (api.ToolCandidatesResponse, error) {
+			return api.ToolCandidatesResponse{
+				Domain: domain,
+				Candidates: []api.ToolCandidate{
+					{
+						Name:        "csv_sum",
+						Description: "Sum numeric CSV values",
+						ArgsSchema:  `{"values":"number[]"}`,
+						Code:        toolCode,
+						CodeHash:    toolHash,
+						Stats: api.ToolCandidateStats{
+							TotalCalls:    5,
+							SuccessCalls:  5,
+							FailureCalls:  0,
+							AvgDurationMs: 11.4,
+							HelpedRuns:    2,
+						},
+						Samples: []api.ToolInvocationSample{
+							{ArgsJSON: `{"values":[1,2]}`, OutputJSON: `{"sum":3}`},
+						},
+					},
+				},
+			}, nil
+		},
+	}
+
+	m := NewModel(client, Options{Domain: "demo"})
+	m.now = fixedClock()
+	m.toastDuration = time.Millisecond
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	for _, msg := range collectCmdMsgs(m.Init()) {
+		m, _ = updateModel(t, m, msg)
+	}
+
+	// Switch to [2] Harness and cycle '[' once (wraps Diff -> Tools!)
+	m, _ = updateModel(t, m, keyChar('2'))
+	m, _ = updateModel(t, m, keyChar('['))
+	if m.harnessTab.SubTab() != HarnessSubTools {
+		t.Fatalf("expected HarnessSubTools after '[' from Diff, got %v", m.harnessTab.SubTab())
+	}
+
+	view := stripANSI(m.View().Content)
+	for _, want := range []string{"[Tools]", "Custom Tools (1 / 8)", "csv_sum", "[GRADUATION CANDIDATE]", "calls=5", "helped=2", "samples=1", "cf-rsi-harness tools graduate csv_sum"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("Harness Tools view missing %q:\n%s", want, view)
+		}
+	}
+
+	// Verify exact frame height & width constraints on Tools subtab
+	lines := strings.Split(m.View().Content, "\n")
+	if len(lines) != 36 {
+		t.Fatalf("expected exact line count 36, got %d", len(lines))
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > 120 {
+			t.Errorf("Tools subtab line %d exceeds width 120 (got %d): %q", i, lw, stripANSI(line))
+		}
+	}
+
+	// Stale toolsSeq response is discarded; tools error is isolated in errKeyTools
+	staleSeq := m.toolsSeq
+	m, _ = updateModel(t, m, keyChar('r')) // increments m.toolsSeq
+	m, _ = updateModel(t, m, toolCandidatesLoadedMsg{
+		seq: staleSeq,
+		err: errors.New("SHOULD_BE_DROPPED"),
+	})
+	if m.errs[errKeyTools] != "" {
+		t.Fatalf("expected stale toolCandidatesLoadedMsg to be dropped, got err=%q", m.errs[errKeyTools])
+	}
+	m, _ = updateModel(t, m, toolCandidatesLoadedMsg{
+		seq: m.toolsSeq,
+		err: errors.New("candidates endpoint error"),
+	})
+	if m.errs[errKeyTools] != "candidates endpoint error" {
+		t.Fatalf("expected errKeyTools recorded, got %+v", m.errs)
 	}
 }

@@ -25,11 +25,26 @@
   "secrets": {
     "required": ["GEMINI_API_KEY"]
   },
+  "containers": [
+    {
+      "class_name": "ToolSandbox",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "sandbox": {
+          "dockerfile": "./Dockerfile"
+        }
+      }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
         "name": "DOMAIN_HARNESS_AGENT",
         "class_name": "DomainHarnessAgent"
+      },
+      {
+        "name": "TOOL_SANDBOX",
+        "class_name": "ToolSandbox"
       }
     ]
   },
@@ -37,6 +52,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["DomainHarnessAgent"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ToolSandbox"]
     }
   ],
   "workflows": [

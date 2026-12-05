@@ -3,6 +3,7 @@ const UNSIGNED_INT_REGEX = /^\d+$/;
 export const HTTP_BODY_LIMITS = Object.freeze({
   MAX_TASK_BODY_BYTES: 512 * 1024,
   MAX_CONFIG_BODY_BYTES: 16 * 1024,
+  MAX_GRADUATE_BODY_BYTES: 16 * 1024,
 } as const);
 
 export type ApiErrorCode =
@@ -11,6 +12,8 @@ export type ApiErrorCode =
   | "PAYLOAD_TOO_LARGE"
   | "NOT_FOUND"
   | "RUN_NOT_FOUND"
+  | "TOOL_NOT_FOUND"
+  | "CONFLICT"
   | "METHOD_NOT_ALLOWED"
   | "INTERNAL_ERROR";
 

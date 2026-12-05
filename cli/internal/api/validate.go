@@ -1,9 +1,11 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"sort"
@@ -27,19 +29,29 @@ const (
 	MinToolTurns = 1
 	MaxToolTurns = 30
 
-	MaxFilenameChars    = 128
-	MaxSystemChars      = 8_000
-	MaxSkillsTotalChars = 24_000
+	MaxFilenameChars         = 128
+	MaxSystemChars           = 8_000
+	MaxSkillsTotalChars      = 24_000
+	MaxCustomTools           = 8
+	MaxCustomToolDescChars   = 300
+	MaxCustomToolSchemaChars = 1_000
+	MaxCustomToolCodeChars   = 8_000
+	MaxCustomToolsTotalChars = 32_000
 
-	DefaultRunsLimit    = 20
-	MinRunsLimit        = 1
-	MaxRunsLimit        = 100
-	DefaultHarnessLimit = 20
-	MinHarnessLimit     = 1
-	MaxHarnessLimit     = 100
-	DefaultLibraryLimit = 50
-	MinLibraryLimit     = 1
-	MaxLibraryLimit     = 200
+	DefaultRunsLimit      = 20
+	MinRunsLimit          = 1
+	MaxRunsLimit          = 100
+	DefaultHarnessLimit   = 20
+	MinHarnessLimit       = 1
+	MaxHarnessLimit       = 100
+	DefaultLibraryLimit   = 50
+	MinLibraryLimit       = 1
+	MaxLibraryLimit       = 200
+	DefaultMinSuccesses   = 3
+	MinSuccessesLimit     = 1
+	MaxSuccessesLimit     = 100
+	DefaultMaxFailureRate = 0.2
+	MaxPRURLChars         = 2_000
 )
 
 var (
@@ -47,6 +59,20 @@ var (
 	runIDRegex           = regexp.MustCompile(`\Arun_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z`)
 	modelNameRegex       = regexp.MustCompile(`\A[a-z0-9][a-z0-9._-]{0,127}\z`)
 	virtualFilenameRegex = regexp.MustCompile(`\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z`)
+	toolNameRegex        = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]{0,47}\z`)
+	codeHashRegex        = regexp.MustCompile(`\A[0-9a-f]{64}\z`)
+
+	reservedCustomToolNames = map[string]struct{}{
+		"list_inputs":        {},
+		"read_input":         {},
+		"load_skill":         {},
+		"write_artifact":     {},
+		"submit_deliverable": {},
+		"run_custom_tool":    {},
+		"index":              {},
+		"registry":           {},
+		"types":              {},
+	}
 )
 
 func hasControlChar(s string) bool {
@@ -332,6 +358,97 @@ func ValidateConfigPatchRequest(req ConfigPatchRequest) error {
 		if err := ValidateMaxToolTurns(*req.MaxToolTurns.Value); err != nil {
 			return fmt.Errorf("maxToolTurns: %w", err)
 		}
+	}
+	return nil
+}
+
+// ComputeCodeHash returns the 64-character lowercase SHA-256 hex digest of raw UTF-8 code,
+// matching Workers src/harness/hash.ts computeSha256Hex.
+func ComputeCodeHash(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return fmt.Sprintf("%x", sum)
+}
+
+// ValidateToolName validates a custom tool name against ^[a-z0-9][a-z0-9_-]{0,47}$ and rejects
+// the 6 built-in executor tools and 3 static tool module filenames (index, registry, types).
+func ValidateToolName(name string) error {
+	if !toolNameRegex.MatchString(name) {
+		return fmt.Errorf("invalid tool name %q: must match ^[a-z0-9][a-z0-9_-]{0,47}$", name)
+	}
+	if _, reserved := reservedCustomToolNames[name]; reserved {
+		return fmt.Errorf("invalid tool name %q: name is reserved", name)
+	}
+	return nil
+}
+
+// ValidateMinSuccesses checks that minSuccesses is within 1..100 inclusive.
+func ValidateMinSuccesses(minSuccesses int) error {
+	return ValidateLimit(minSuccesses, MinSuccessesLimit, MaxSuccessesLimit, "minSuccesses")
+}
+
+// ValidateMaxFailureRate checks that maxFailureRate is a finite float in [0.0, 1.0].
+func ValidateMaxFailureRate(rate float64) error {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 1 {
+		return fmt.Errorf("query parameter %q must be a finite number between 0 and 1 (got %v)", "maxFailureRate", rate)
+	}
+	return nil
+}
+
+// ValidateCodeHash checks that hash is a 64-character lowercase SHA-256 hex digest.
+func ValidateCodeHash(hash string) error {
+	if !codeHashRegex.MatchString(hash) {
+		return fmt.Errorf("invalid codeHash %q: must be a 64-character lowercase SHA-256 hex digest", hash)
+	}
+	return nil
+}
+
+// ValidatePRURL validates an optional PR URL (must be http/https with host, no userinfo or control chars).
+func ValidatePRURL(raw string) error {
+	if raw == "" {
+		return errors.New("prUrl must not be empty")
+	}
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("invalid prUrl %q: must not contain leading or trailing whitespace", raw)
+	}
+	if hasControlChar(raw) {
+		return fmt.Errorf("invalid prUrl %q: must not contain control characters", raw)
+	}
+	if UTF16Len(raw) > MaxPRURLChars {
+		return fmt.Errorf("prUrl exceeds maximum length of %d characters", MaxPRURLChars)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid prUrl %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid prUrl %q: scheme must be http or https", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid prUrl %q: embedded userinfo/credentials are not allowed", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid prUrl %q: host is required", raw)
+	}
+	return nil
+}
+
+// ValidateMarkToolGraduatedRequest performs pre-flight validation of POST /domains/:domain/tools/:toolName/mark-graduated.
+func ValidateMarkToolGraduatedRequest(req MarkToolGraduatedRequest) error {
+	if err := ValidateCodeHash(req.ExpectedCodeHash); err != nil {
+		return fmt.Errorf("expectedCodeHash: %w", err)
+	}
+	if req.PRURL != "" {
+		if err := ValidatePRURL(req.PRURL); err != nil {
+			return fmt.Errorf("prUrl: %w", err)
+		}
+	}
+	marshaled, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("encode mark-graduated request: %w", err)
+	}
+	if len(marshaled) > MaxConfigBodyBytes {
+		return fmt.Errorf("mark-graduated body exceeds maximum allowed size of %d bytes (got %d)", MaxConfigBodyBytes, len(marshaled))
 	}
 	return nil
 }

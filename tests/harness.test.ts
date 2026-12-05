@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type {
   AfterToolHook,
   BeforeFinishHook,
+  CustomToolPatchOp,
   DeclarativeHook,
+  HarnessCustomTool,
   HarnessPatch,
   HarnessSkill,
   HarnessTree,
@@ -10,9 +13,12 @@ import type {
 } from "../src/harness";
 import {
   applyPatchAndValidate,
+  computeSha256Hex,
   createInitialHarness,
   diffHarnesses,
   HARNESS_LIMITS,
+  isReservedCustomToolName,
+  RESERVED_CUSTOM_TOOL_NAMES,
   RUNTIME_CONFIG_LIMITS,
   VALID_TOOL_NAMES,
   validateHarness,
@@ -20,18 +26,31 @@ import {
   validateSafeRegex,
   validateVirtualFilename,
 } from "../src/harness";
+import { computeSha256Hex as promptsComputeSha256Hex } from "../src/prompts";
+import {
+  getStaticCustomTool,
+  listStaticCustomToolNames,
+  STATIC_CUSTOM_TOOLS,
+  type StaticCustomTool,
+} from "../src/tools";
 
 function makeBaseTree(overrides?: Partial<HarnessTree>): HarnessTree {
   const seed = createInitialHarness();
+  const hasCustomToolsOverride = overrides !== undefined && Object.hasOwn(overrides, "customTools");
   return {
     system: overrides?.system ?? seed.system,
     skills: overrides?.skills ?? seed.skills,
     hooks: overrides?.hooks ?? seed.hooks,
+    ...(hasCustomToolsOverride
+      ? overrides.customTools !== undefined
+        ? { customTools: overrides.customTools }
+        : {}
+      : { customTools: seed.customTools ?? {} }),
   };
 }
 
 describe("1. Initial seed harness (createInitialHarness)", () => {
-  it("produces a valid, clean v1 seed with Available Skills anchor and empty skills/hooks", () => {
+  it("produces a valid, clean v1 seed with Available Skills/Custom Tools anchors and empty skills/hooks/customTools", () => {
     const seed = createInitialHarness();
     const result = validateHarness(seed);
 
@@ -39,7 +58,9 @@ describe("1. Initial seed harness (createInitialHarness)", () => {
     expect(result.issues).toEqual([]);
     expect(seed.skills).toEqual({});
     expect(seed.hooks).toEqual([]);
+    expect(seed.customTools).toEqual({});
     expect(seed.system).toContain("## Available Skills\n(none yet)");
+    expect(seed.system).toContain("## Available Custom Tools\n(none yet)");
     expect(seed.system).toContain("## Evidence Boundary");
     for (const tool of VALID_TOOL_NAMES) {
       expect(seed.system).toContain(tool);
@@ -54,6 +75,7 @@ describe("1. Initial seed harness (createInitialHarness)", () => {
     expect(a).not.toBe(b);
     expect(a.skills).not.toBe(b.skills);
     expect(a.hooks).not.toBe(b.hooks);
+    expect(a.customTools).not.toBe(b.customTools);
   });
 });
 
@@ -1017,5 +1039,701 @@ describe("7. Runtime config patch validation (validateRuntimeConfigPatch)", () =
         `Expected maxToolTurns ${String(badTurn)} to be rejected`,
       ).toBe(false);
     }
+  });
+});
+
+describe("8. Layer 4 customTools validation (limits, triggers, static safety & backward compatibility)", () => {
+  const validSyncCode = "export function run(args, ctx) { return { total: Number(args.x ?? 0) }; }";
+  const validAsyncCode =
+    "export async function run(args, ctx) { return Object.keys(ctx.inputs).length; }";
+  const sampleTool: HarnessCustomTool = {
+    description: "Compute deterministic numeric totals.",
+    argsSchema: '{"x": "number"}',
+    code: validSyncCode,
+  };
+
+  it("supports backward-compatible HarnessTree without customTools and accepts run_custom_tool in hooks", () => {
+    const legacyTree: HarnessTree = {
+      system: "Solve the task cleanly.",
+      skills: {},
+      hooks: [
+        {
+          id: "require-custom-tool",
+          event: "beforeFinish",
+          requireToolCalled: ["run_custom_tool"],
+          blockReason: "Must call run_custom_tool first.",
+        },
+        {
+          id: "hint-custom-tool",
+          event: "afterTool",
+          toolName: "run_custom_tool",
+          matchErrorRegex: "not found",
+          appendHint: "Check Available Custom Tools for exact tool names.",
+        },
+      ],
+    };
+
+    expect(legacyTree.customTools).toBeUndefined();
+    const res = validateHarness(legacyTree);
+    expect(res.ok).toBe(true);
+    expect(res.issues).toEqual([]);
+
+    const normalizedTree: HarnessTree = {
+      ...legacyTree,
+      customTools: {},
+    };
+    const diff = diffHarnesses(legacyTree, normalizedTree);
+    expect(diff.hasChanges).toBe(false);
+    expect(diff.changes).toEqual([]);
+  });
+
+  it("accepts sync and async pure ESM JS tools using safe built-ins and non-colliding identifiers", () => {
+    const pureJsCode = [
+      "function prefetch(items) { return items.map((n) => Math.round(n * 100) / 100); }",
+      "function myFunction(value) { return JSON.parse(JSON.stringify(value)); }",
+      "export async function run(args, ctx) {",
+      "  const data = prefetch(Array.isArray(args.values) ? args.values : []);",
+      "  const map = new Map([[ 'count', data.length ]]);",
+      "  return myFunction({ count: map.get('count'), files: Object.keys(ctx.inputs) });",
+      "}",
+    ].join("\n");
+
+    const tree = makeBaseTree({
+      system:
+        "Use `calc_sum` for sums and `parse_metrics` for metrics.\n## Available Custom Tools\n- `calc_sum`\n- `parse_metrics`",
+      customTools: {
+        calc_sum: sampleTool,
+        parse_metrics: {
+          description: "Parse and normalize numeric metrics.",
+          argsSchema: '{"values": "number[]"}',
+          code: pureJsCode,
+        },
+      },
+    });
+    expect(validateHarness(tree).ok).toBe(true);
+
+    const asyncTree = makeBaseTree({
+      system: 'Call run_custom_tool("count_inputs") to inspect input count.',
+      customTools: {
+        count_inputs: {
+          description: "Count input files.",
+          argsSchema: "{}",
+          code: validAsyncCode,
+        },
+      },
+    });
+    expect(validateHarness(asyncTree).ok).toBe(true);
+  });
+
+  it("enforces UNTRIGGERED_CUSTOM_TOOL with token boundaries and exempts graduated: true tools", () => {
+    const missingRes = validateHarness(
+      makeBaseTree({
+        system: "Solve the task carefully.\n## Available Custom Tools\n(none yet)",
+        customTools: { calc: sampleTool },
+      }),
+    );
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.issues.some((i) => i.code === "UNTRIGGERED_CUSTOM_TOOL")).toBe(true);
+
+    for (const system of [
+      "Use calc-tax to compute totals.",
+      "Call my_calc when needed.",
+      "Prefer calc2 for sums.",
+      "Use acalc helper.",
+      "Run CALC on numbers.",
+    ]) {
+      const res = validateHarness(
+        makeBaseTree({
+          system,
+          customTools: { calc: sampleTool },
+        }),
+      );
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.code === "UNTRIGGERED_CUSTOM_TOOL")).toBe(true);
+    }
+
+    for (const system of [
+      'Call run_custom_tool("calc", "{}") before writing output.',
+      "## Available Custom Tools\n- `calc`: Compute totals.",
+      "## Available Custom Tools\ntool: calc",
+    ]) {
+      expect(
+        validateHarness(
+          makeBaseTree({
+            system,
+            customTools: { calc: sampleTool },
+          }),
+        ).ok,
+      ).toBe(true);
+    }
+
+    // Graduated tools are exempt from UNTRIGGERED_CUSTOM_TOOL
+    const graduatedRes = validateHarness(
+      makeBaseTree({
+        system: "Solve the task cleanly without mentioning archived tools.",
+        customTools: {
+          calc: {
+            ...sampleTool,
+            graduated: true,
+          },
+        },
+      }),
+    );
+    expect(graduatedRes.ok).toBe(true);
+  });
+
+  it("rejects invalid custom tool keys and all reserved built-in / module names while accepting 48-char keys", () => {
+    const invalidKeys = ["Calc", "my tool", "../x", "-leading", "_leading", `a${"b".repeat(48)}`];
+    for (const key of invalidKeys) {
+      const res = validateHarness(
+        makeBaseTree({
+          system: `Use ${key} when needed.`,
+          customTools: { [key]: sampleTool },
+        }),
+      );
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.code === "INVALID_CUSTOM_TOOL_KEY")).toBe(true);
+    }
+
+    expect(RESERVED_CUSTOM_TOOL_NAMES).toEqual([
+      "list_inputs",
+      "read_input",
+      "load_skill",
+      "write_artifact",
+      "submit_deliverable",
+      "run_custom_tool",
+      "index",
+      "registry",
+      "types",
+    ]);
+
+    for (const reserved of RESERVED_CUSTOM_TOOL_NAMES) {
+      expect(isReservedCustomToolName(reserved)).toBe(true);
+      const res = validateHarness(
+        makeBaseTree({
+          system: `Use \`${reserved}\` when needed.`,
+          customTools: { [reserved]: sampleTool },
+        }),
+      );
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.code === "INVALID_CUSTOM_TOOL_KEY")).toBe(true);
+    }
+    expect(isReservedCustomToolName("calc_tax")).toBe(false);
+
+    const exact48Key = `a${"b".repeat(47)}`;
+    expect(exact48Key.length).toBe(48);
+    expect(
+      validateHarness(
+        makeBaseTree({
+          system: `Use \`${exact48Key}\` when applicable.`,
+          customTools: { [exact48Key]: sampleTool },
+        }),
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("enforces empty and per-field max-length checks on description, argsSchema, and code", () => {
+    const emptyCases: readonly { readonly tool: HarnessCustomTool; readonly path: string }[] = [
+      { tool: { ...sampleTool, description: "   " }, path: "customTools.t1.description" },
+      { tool: { ...sampleTool, argsSchema: "\t\n" }, path: "customTools.t1.argsSchema" },
+      { tool: { ...sampleTool, code: "" }, path: "customTools.t1.code" },
+    ];
+    for (const testCase of emptyCases) {
+      const res = validateHarness(
+        makeBaseTree({ system: "Use `t1`.", customTools: { t1: testCase.tool } }),
+      );
+      expect(res.ok).toBe(false);
+      expect(
+        res.issues.some((i) => i.code === "CUSTOM_TOOL_FIELD_EMPTY" && i.path === testCase.path),
+      ).toBe(true);
+    }
+
+    const codePrefix = "export function run() { return '";
+    const codeSuffix = "'; }";
+    const exactCode = `${codePrefix}${"c".repeat(HARNESS_LIMITS.MAX_CUSTOM_TOOL_CODE_CHARS - codePrefix.length - codeSuffix.length)}${codeSuffix}`;
+    expect(exactCode.length).toBe(HARNESS_LIMITS.MAX_CUSTOM_TOOL_CODE_CHARS);
+
+    const exactRes = validateHarness(
+      makeBaseTree({
+        system: "Use `t1`.",
+        customTools: {
+          t1: {
+            description: "d".repeat(HARNESS_LIMITS.MAX_CUSTOM_TOOL_DESCRIPTION_CHARS),
+            argsSchema: "s".repeat(HARNESS_LIMITS.MAX_CUSTOM_TOOL_ARGS_SCHEMA_CHARS),
+            code: exactCode,
+          },
+        },
+      }),
+    );
+    expect(exactRes.ok).toBe(true);
+
+    const longDesc = validateHarness(
+      makeBaseTree({
+        system: "Use `t1`.",
+        customTools: {
+          t1: {
+            ...sampleTool,
+            description: "d".repeat(HARNESS_LIMITS.MAX_CUSTOM_TOOL_DESCRIPTION_CHARS + 1),
+          },
+        },
+      }),
+    );
+    expect(longDesc.ok).toBe(false);
+    expect(longDesc.issues.some((i) => i.code === "CUSTOM_TOOL_FIELD_TOO_LONG")).toBe(true);
+
+    const longSchema = validateHarness(
+      makeBaseTree({
+        system: "Use `t1`.",
+        customTools: {
+          t1: {
+            ...sampleTool,
+            argsSchema: "s".repeat(HARNESS_LIMITS.MAX_CUSTOM_TOOL_ARGS_SCHEMA_CHARS + 1),
+          },
+        },
+      }),
+    );
+    expect(longSchema.ok).toBe(false);
+    expect(longSchema.issues.some((i) => i.code === "CUSTOM_TOOL_FIELD_TOO_LONG")).toBe(true);
+
+    const longCode = validateHarness(
+      makeBaseTree({
+        system: "Use `t1`.",
+        customTools: {
+          t1: {
+            ...sampleTool,
+            code: `${exactCode} `,
+          },
+        },
+      }),
+    );
+    expect(longCode.ok).toBe(false);
+    expect(longCode.issues.some((i) => i.code === "CUSTOM_TOOL_FIELD_TOO_LONG")).toBe(true);
+  });
+
+  it("enforces MAX_CUSTOM_TOOLS (8 allowed, 9 rejected) and MAX_CUSTOM_TOOLS_TOTAL_CHARS (32,000 allowed, 32,001 rejected)", () => {
+    const buildTools = (
+      count: number,
+      codeLen: number,
+      descLen = 10,
+      schemaLen = 10,
+    ): HarnessTree => {
+      const customTools: Record<string, HarnessCustomTool> = {};
+      const names: string[] = [];
+      const prefix = "export function run() { return '";
+      const suffix = "'; }";
+      const padLen = Math.max(0, codeLen - prefix.length - suffix.length);
+      const code = `${prefix}${"x".repeat(padLen)}${suffix}`;
+
+      for (let i = 1; i <= count; i += 1) {
+        const name = `tool-${i}`;
+        names.push(name);
+        customTools[name] = {
+          description: "d".repeat(descLen),
+          argsSchema: "s".repeat(schemaLen),
+          code,
+        };
+      }
+      return makeBaseTree({
+        system: `Available custom tools: ${names.map((n) => `\`${n}\``).join(", ")}`,
+        customTools,
+      });
+    };
+
+    expect(validateHarness(buildTools(8, 100)).ok).toBe(true);
+
+    const tooMany = validateHarness(buildTools(9, 100));
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.issues.some((i) => i.code === "TOO_MANY_CUSTOM_TOOLS")).toBe(true);
+
+    // 8 tools * (100 desc + 100 schema + 3,800 code) = 32,000 chars exact
+    expect(validateHarness(buildTools(8, 3_800, 100, 100)).ok).toBe(true);
+
+    // Add 1 char to reach 32,001
+    const overTotalBase = buildTools(8, 3_800, 100, 100);
+    const firstTool = overTotalBase.customTools?.["tool-1"];
+    expect(firstTool).toBeDefined();
+    const overTotalRes = validateHarness({
+      ...overTotalBase,
+      customTools: {
+        ...overTotalBase.customTools,
+        "tool-1": {
+          description: "d".repeat(101),
+          argsSchema: firstTool?.argsSchema ?? "",
+          code: firstTool?.code ?? "",
+        },
+      },
+    });
+    expect(overTotalRes.ok).toBe(false);
+    expect(overTotalRes.issues.some((i) => i.code === "CUSTOM_TOOLS_TOTAL_TOO_LONG")).toBe(true);
+  });
+
+  it("rejects custom tool code missing export (async) function run(...) with INVALID_CUSTOM_TOOL_CODE", () => {
+    const missingExportCases = [
+      "function run(args) { return args; }",
+      "export default function run(args) { return args; }",
+      "export const run = (args) => args;",
+      "export function execute(args) { return args; }",
+    ];
+    for (const code of missingExportCases) {
+      const res = validateHarness(
+        makeBaseTree({
+          system: "Use `t1`.",
+          customTools: { t1: { ...sampleTool, code } },
+        }),
+      );
+      expect(res.ok, `Expected code "${code}" to fail`).toBe(false);
+      expect(res.issues.some((i) => i.code === "INVALID_CUSTOM_TOOL_CODE")).toBe(true);
+    }
+  });
+
+  it("rejects every banned unsafe API token with UNSAFE_CUSTOM_TOOL_CODE", () => {
+    const unsafeSnippets = [
+      "export function run(args) { return eval(args.expr); }",
+      'export function run() { return new Function("return 1")(); }',
+      'export function run() { return Function("return 1")(); }',
+      'export async function run() { return await import("node:path"); }',
+      'export function run() { return require("fs"); }',
+      'import cp from "node:child_process"; export function run() { return cp; }',
+      'import fs from "node:fs"; export function run() { return fs; }',
+      'import fsp from "node:fs/promises"; export function run() { return fsp; }',
+      'import net from "node:net"; export function run() { return net; }',
+      'import http from "node:http"; export function run() { return http; }',
+      'import http2 from "node:http2"; export function run() { return http2; }',
+      'import https from "node:https"; export function run() { return https; }',
+      'import tls from "node:tls"; export function run() { return tls; }',
+      'import dgram from "node:dgram"; export function run() { return dgram; }',
+      'import vm from "node:vm"; export function run() { return vm; }',
+      'import wt from "node:worker_threads"; export function run() { return wt; }',
+      'import os from "node:os"; export function run() { return os; }',
+      'import dns from "node:dns"; export function run() { return dns; }',
+      'import fs from "fs"; export function run() { return fs; }',
+      'import * as fsp from "fs/promises"; export function run() { return fsp; }',
+      'import { execSync } from "child_process"; export function run() { return execSync; }',
+      'import{readFileSync}from"fs"; export function run() { return readFileSync; }',
+      'import "fs/promises"; export function run() { return 1; }',
+      'import "child_process"; export function run() { return 1; }',
+      'import net from "net"; export function run() { return net; }',
+      'import http from "http"; export function run() { return http; }',
+      'import http2 from "http2"; export function run() { return http2; }',
+      'import https from "https"; export function run() { return https; }',
+      'import tls from "tls"; export function run() { return tls; }',
+      'import dgram from "dgram"; export function run() { return dgram; }',
+      'import vm from "vm"; export function run() { return vm; }',
+      'import wt from "worker_threads"; export function run() { return wt; }',
+      'import os from "os"; export function run() { return os; }',
+      'import dns from "dns"; export function run() { return dns; }',
+      'export { readFileSync } from "fs"; export function run() { return 1; }',
+      'export * from "child_process"; export function run() { return 1; }',
+      "export function run() { return process.env.GEMINI_API_KEY; }",
+      'export async function run() { return await fetch("https://example.com"); }',
+      'export function run() { return new WebSocket("wss://example.com"); }',
+    ];
+
+    for (const code of unsafeSnippets) {
+      const res = validateHarness(
+        makeBaseTree({
+          system: "Use `unsafe_tool`.",
+          customTools: {
+            unsafe_tool: {
+              ...sampleTool,
+              code,
+            },
+          },
+        }),
+      );
+      expect(res.ok, `Expected unsafe code to be rejected: ${code}`).toBe(false);
+      expect(
+        res.issues.some((i) => i.code === "UNSAFE_CUSTOM_TOOL_CODE"),
+        `Expected UNSAFE_CUSTOM_TOOL_CODE for: ${code}`,
+      ).toBe(true);
+    }
+
+    // Non-false-positive checks: plain strings/property names containing built-in names or "from" must pass
+    const safeSnippets = [
+      'export function run(args) { return { os: "mac", fs: "ok", net: 100, http: "v1", dns: args.from ?? "fs" }; }',
+      'export function run() { const from = "fs"; return { label: "child_process", value: from }; }',
+    ];
+    for (const code of safeSnippets) {
+      const res = validateHarness(
+        makeBaseTree({
+          system: "Use `safe_tool`.",
+          customTools: { safe_tool: { ...sampleTool, code } },
+        }),
+      );
+      expect(res.ok, `Expected safe code to pass: ${code}`).toBe(true);
+    }
+  });
+});
+
+describe("9. Custom tool patch ops, graduated non-forgeability & tool:<name> diff", () => {
+  const sumCodeV1 = "export function run(args) { return { sum: (args.a ?? 0) + (args.b ?? 0) }; }";
+  const sumCodeV2 =
+    "export function run(args) { return { sum: Number(args.a ?? 0) + Number(args.b ?? 0) }; }";
+
+  it("applies customToolOps upsert/delete atomically, preserves untouched graduated flag, and resets graduated on upsert", () => {
+    const base = makeBaseTree({
+      system: "Use `legacy_tool` if needed.\n## Available Custom Tools\n(none yet)",
+      customTools: {
+        legacy_tool: {
+          description: "Graduated tool kept for record.",
+          argsSchema: "{}",
+          code: "export function run() { return 1; }",
+          graduated: true,
+        },
+      },
+    });
+
+    // Add calc_sum while leaving legacy_tool untouched -> legacy_tool.graduated stays true
+    const patchWithForgedFlag = {
+      rationale: "Add calc_sum tool.",
+      system: `${base.system}\n- \`calc_sum\`: Sum two numbers.`,
+      skillOps: [],
+      hookOps: [],
+      customToolOps: [
+        {
+          op: "upsert",
+          name: "calc_sum",
+          description: "Sum two numbers.",
+          argsSchema: '{"a": "number", "b": "number"}',
+          code: sumCodeV1,
+          graduated: true,
+        } as CustomToolPatchOp,
+      ],
+    } satisfies HarnessPatch;
+
+    const addRes = applyPatchAndValidate(base, patchWithForgedFlag);
+    expect(addRes.ok).toBe(true);
+    if (!addRes.ok) {
+      return;
+    }
+
+    // Untouched graduated tool preserves graduated: true
+    expect(addRes.harness.customTools?.legacy_tool?.graduated).toBe(true);
+    // Upserted tool must NOT have forged graduated: true
+    expect(addRes.harness.customTools?.calc_sum?.graduated).toBeUndefined();
+    // Base tree remains unmutated
+    expect(base.customTools?.calc_sum).toBeUndefined();
+
+    // Upserting legacy_tool resets graduated flag and requires system trigger
+    const updateGraduatedRes = applyPatchAndValidate(addRes.harness, {
+      rationale: "Modify legacy_tool and delete calc_sum.",
+      system: "Use `legacy_tool` for updated computation.",
+      skillOps: [],
+      hookOps: [],
+      customToolOps: [
+        {
+          op: "upsert",
+          name: "legacy_tool",
+          description: "Updated computation.",
+          argsSchema: "{}",
+          code: sumCodeV2,
+        },
+        {
+          op: "delete",
+          name: "calc_sum",
+        },
+      ],
+    });
+    expect(updateGraduatedRes.ok).toBe(true);
+    if (!updateGraduatedRes.ok) {
+      return;
+    }
+    expect(updateGraduatedRes.harness.customTools?.legacy_tool?.graduated).toBeUndefined();
+    expect(updateGraduatedRes.harness.customTools?.legacy_tool?.code).toBe(sumCodeV2);
+    expect(updateGraduatedRes.harness.customTools?.calc_sum).toBeUndefined();
+  });
+
+  it("rejects malformed customToolOps and __proto__ prototype pollution attempts", () => {
+    const base = createInitialHarness();
+    const malformed = applyPatchAndValidate(base, {
+      rationale: "Malformed custom tool ops",
+      skillOps: [],
+      hookOps: [],
+      customToolOps: [
+        { op: "upsert", name: "broken" },
+        { op: "delete", name: "" },
+        { op: "rename" as "delete", name: "x" },
+      ],
+    });
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.issues.some((i) => i.path === "customToolOps[0].description")).toBe(true);
+      expect(malformed.issues.some((i) => i.path === "customToolOps[0].argsSchema")).toBe(true);
+      expect(malformed.issues.some((i) => i.path === "customToolOps[0].code")).toBe(true);
+      expect(malformed.issues.some((i) => i.path === "customToolOps[1].name")).toBe(true);
+      expect(malformed.issues.some((i) => i.path === "customToolOps[2].op")).toBe(true);
+    }
+
+    const protoRes = applyPatchAndValidate(base, {
+      rationale: "Attempt prototype pollution via __proto__ custom tool key",
+      skillOps: [],
+      hookOps: [],
+      customToolOps: [
+        {
+          op: "upsert",
+          name: "__proto__",
+          description: "polluted",
+          argsSchema: "{}",
+          code: sumCodeV1,
+        },
+      ],
+    });
+    expect(protoRes.ok).toBe(false);
+    if (!protoRes.ok) {
+      expect(protoRes.issues.some((i) => i.code === "INVALID_CUSTOM_TOOL_KEY")).toBe(true);
+    }
+    expect(Object.hasOwn(Object.prototype, "argsSchema")).toBe(false);
+    expect(Object.keys(base.customTools ?? {})).toEqual([]);
+  });
+
+  it("produces sorted tool:<name> diff changes (added/modified/removed/graduated toggle) and handles constructor key", () => {
+    const before = makeBaseTree({
+      system: "Use `beta_tool`, `gamma_tool`, and `zeta_tool`.",
+      customTools: {
+        beta_tool: {
+          description: "Beta v1",
+          argsSchema: '{"a": "number"}',
+          code: sumCodeV1,
+        },
+        gamma_tool: {
+          description: "Gamma tool",
+          argsSchema: "{}",
+          code: sumCodeV1,
+        },
+        zeta_tool: {
+          description: "Zeta tool",
+          argsSchema: "{}",
+          code: sumCodeV1,
+        },
+      },
+    });
+
+    const after = makeBaseTree({
+      system: "Use `alpha_tool`, `beta_tool`, and `gamma_tool`.",
+      customTools: {
+        alpha_tool: {
+          description: "Alpha new tool",
+          argsSchema: "{}",
+          code: sumCodeV1,
+        },
+        beta_tool: {
+          description: "Beta v2",
+          argsSchema: '{"a": "number", "b": "number"}',
+          code: sumCodeV2,
+        },
+        gamma_tool: {
+          description: "Gamma tool",
+          argsSchema: "{}",
+          code: sumCodeV1,
+          graduated: true,
+        },
+      },
+    });
+
+    const diff = diffHarnesses(before, after);
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.changes.map((c) => `${c.changeId}:${c.kind}`)).toEqual([
+      "system:modified",
+      "tool:alpha_tool:added",
+      "tool:beta_tool:modified",
+      "tool:gamma_tool:modified",
+      "tool:zeta_tool:removed",
+    ]);
+
+    const gammaChange = diff.changes.find((c) => c.changeId === "tool:gamma_tool");
+    expect(gammaChange?.detail).toContain("+graduated: true");
+    expect(diff.editsMd).toContain("## tool:alpha_tool (added)");
+    expect(diff.editsMd).toContain("## tool:beta_tool (modified)");
+    expect(diff.editsMd).toContain("## tool:gamma_tool (modified)");
+    expect(diff.editsMd).toContain("## tool:zeta_tool (removed)");
+
+    // Prototype-colliding key "constructor"
+    const withoutCtor = makeBaseTree({ system: "Use `constructor`.", customTools: {} });
+    const withCtor = makeBaseTree({
+      system: "Use `constructor`.",
+      customTools: {
+        constructor: {
+          description: "Construct payload",
+          argsSchema: "{}",
+          code: sumCodeV1,
+        },
+      },
+    });
+    const ctorAdded = diffHarnesses(withoutCtor, withCtor);
+    expect(ctorAdded.changes.map((c) => `${c.changeId}:${c.kind}`)).toEqual([
+      "tool:constructor:added",
+    ]);
+    const ctorRemoved = diffHarnesses(withCtor, withoutCtor);
+    expect(ctorRemoved.changes.map((c) => `${c.changeId}:${c.kind}`)).toEqual([
+      "tool:constructor:removed",
+    ]);
+  });
+});
+
+describe("10. computeSha256Hex parity & static tools registry skeleton", () => {
+  it("matches node:crypto SHA-256 and src/prompts computeSha256Hex across ASCII, UTF-8, and block boundaries", () => {
+    const samples = [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      "a".repeat(128),
+      "日本語のカスタムツールテスト🚀",
+      "export function run(args, ctx) {\n  return { ok: true, count: Object.keys(ctx.inputs).length };\n}\n",
+    ];
+
+    for (const sample of samples) {
+      const expected = createHash("sha256").update(sample, "utf8").digest("hex");
+      const actual = computeSha256Hex(sample);
+      expect(actual).toBe(expected);
+      expect(actual).toMatch(/^[0-9a-f]{64}$/);
+      expect(actual).toBe(promptsComputeSha256Hex(sample));
+    }
+  });
+
+  it("exposes frozen STATIC_CUSTOM_TOOLS and safe own-property lookup helpers", () => {
+    expect(Object.isFrozen(STATIC_CUSTOM_TOOLS)).toBe(true);
+    const liveNames = listStaticCustomToolNames();
+    const expectedLiveNames = Object.keys(STATIC_CUSTOM_TOOLS).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    expect(liveNames).toEqual(expectedLiveNames);
+    for (const name of liveNames) {
+      const tool = getStaticCustomTool(name);
+      expect(tool).toBeDefined();
+      expect(tool?.name).toBe(name);
+      expect(tool?.description.trim().length ?? 0).toBeGreaterThan(0);
+      expect(tool?.argsSchema.trim().length ?? 0).toBeGreaterThan(0);
+      expect(typeof tool?.run).toBe("function");
+    }
+
+    expect(getStaticCustomTool("constructor")).toBeUndefined();
+    expect(getStaticCustomTool("toString")).toBeUndefined();
+    expect(getStaticCustomTool("missing_tool")).toBeUndefined();
+
+    const emptyRegistry: Readonly<Record<string, StaticCustomTool>> = Object.freeze({});
+    expect(listStaticCustomToolNames(emptyRegistry)).toEqual([]);
+    expect(getStaticCustomTool("alpha_calc", emptyRegistry)).toBeUndefined();
+
+    const fakeToolA: StaticCustomTool = {
+      name: "alpha_calc",
+      description: "Alpha",
+      argsSchema: "{}",
+      run: () => 1,
+    };
+    const fakeToolZ: StaticCustomTool = {
+      name: "zeta_calc",
+      description: "Zeta",
+      argsSchema: "{}",
+      run: () => 2,
+    };
+    const customRegistry = Object.freeze({
+      zeta_calc: fakeToolZ,
+      alpha_calc: fakeToolA,
+    });
+    expect(listStaticCustomToolNames(customRegistry)).toEqual(["alpha_calc", "zeta_calc"]);
+    expect(getStaticCustomTool("alpha_calc", customRegistry)).toBe(fakeToolA);
+    expect(getStaticCustomTool("constructor", customRegistry)).toBeUndefined();
   });
 });

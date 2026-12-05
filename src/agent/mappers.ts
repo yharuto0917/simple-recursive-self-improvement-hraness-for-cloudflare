@@ -1,10 +1,11 @@
-import type { RolloutResult } from "../executor";
+import type { CustomToolInvocationRecord, RolloutResult } from "../executor/types";
 import {
   type AfterToolHook,
   type BeforeFinishHook,
   type DeclarativeHook,
   type HarnessChange,
   type HarnessChangeKind,
+  type HarnessCustomTool,
   type HarnessSkill,
   type HarnessTree,
   isToolName,
@@ -89,6 +90,20 @@ export function validateLimit(
   }
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > max) {
     throw new Error(`${label} must be an integer between ${min} and ${max}.`);
+  }
+  return raw;
+}
+
+export function validateMaxFailureRate(
+  raw: number | undefined,
+  defaultValue: number,
+  label: string,
+): number {
+  if (raw === undefined) {
+    return defaultValue;
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+    throw new Error(`${label} must be a finite number between 0 and 1.`);
   }
   return raw;
 }
@@ -265,6 +280,69 @@ export function validateCommitPayload(runId: string, payload: CommitRunResultPay
       throw new Error(`Invalid libraryEntry payload for run "${runId}".`);
     }
   }
+  if (payload.customToolInvocations !== undefined) {
+    if (!Array.isArray(payload.customToolInvocations)) {
+      throw new Error(`Invalid customToolInvocations payload for run "${runId}": expected array.`);
+    }
+    for (let idx = 0; idx < payload.customToolInvocations.length; idx += 1) {
+      parseCustomToolInvocationRecord(
+        payload.customToolInvocations[idx],
+        `commitRunResult[${runId}].customToolInvocations[${idx}]`,
+      );
+    }
+  }
+}
+
+export function parseCustomToolInvocationRecord(
+  raw: unknown,
+  label: string,
+): CustomToolInvocationRecord {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.toolName !== "string" ||
+    raw.toolName.length === 0 ||
+    typeof raw.codeHash !== "string" ||
+    raw.codeHash.length === 0 ||
+    typeof raw.argsJson !== "string" ||
+    typeof raw.ok !== "boolean" ||
+    typeof raw.durationMs !== "number" ||
+    !Number.isFinite(raw.durationMs) ||
+    raw.durationMs < 0
+  ) {
+    throw new Error(`Invalid custom tool invocation record in ${label}.`);
+  }
+  if (raw.outputJson !== undefined && typeof raw.outputJson !== "string") {
+    throw new Error(`Invalid outputJson in ${label}: expected string.`);
+  }
+  if (raw.error !== undefined && typeof raw.error !== "string") {
+    throw new Error(`Invalid error in ${label}: expected string.`);
+  }
+  return {
+    toolName: raw.toolName,
+    codeHash: raw.codeHash,
+    argsJson: raw.argsJson,
+    ok: raw.ok,
+    ...(raw.outputJson !== undefined ? { outputJson: raw.outputJson } : {}),
+    ...(raw.error !== undefined ? { error: raw.error } : {}),
+    durationMs: raw.durationMs,
+  };
+}
+
+export function extractCustomToolInvocationsFromDeliverableStep(
+  payloadJson: string,
+  runId: string,
+): readonly CustomToolInvocationRecord[] {
+  const label = `run_steps[${runId}].customToolInvocations`;
+  const parsed = parseJsonRaw(payloadJson, label);
+  if (!isPlainRecord(parsed) || parsed.customToolInvocations === undefined) {
+    return [];
+  }
+  if (!Array.isArray(parsed.customToolInvocations)) {
+    throw new Error(`Corrupted ${label}: expected array.`);
+  }
+  return parsed.customToolInvocations.map((item, idx) =>
+    parseCustomToolInvocationRecord(item, `${label}[${idx}]`),
+  );
 }
 
 function parseJsonRaw(raw: string, label: string): unknown {
@@ -464,10 +542,36 @@ export function parseHarnessTree(raw: string, version: number): HarnessTree {
 
   const hooks = parsed.hooks.map((item) => parseDeclarativeHook(item, label));
 
+  const customTools: Record<string, HarnessCustomTool> = {};
+  if (parsed.customTools !== undefined) {
+    if (!isPlainRecord(parsed.customTools)) {
+      throw new Error(`Corrupted ${label}: customTools must be a plain object.`);
+    }
+    for (const key of Object.keys(parsed.customTools)) {
+      const rawTool = Object.hasOwn(parsed.customTools, key) ? parsed.customTools[key] : undefined;
+      if (
+        !isPlainRecord(rawTool) ||
+        typeof rawTool.description !== "string" ||
+        typeof rawTool.argsSchema !== "string" ||
+        typeof rawTool.code !== "string" ||
+        (rawTool.graduated !== undefined && typeof rawTool.graduated !== "boolean")
+      ) {
+        throw new Error(`Corrupted ${label}: invalid custom tool "${key}".`);
+      }
+      setOwnProperty(customTools, key, {
+        description: rawTool.description,
+        argsSchema: rawTool.argsSchema,
+        code: rawTool.code,
+        ...(rawTool.graduated !== undefined ? { graduated: rawTool.graduated } : {}),
+      });
+    }
+  }
+
   return {
     system: parsed.system,
     skills,
     hooks,
+    customTools,
   };
 }
 

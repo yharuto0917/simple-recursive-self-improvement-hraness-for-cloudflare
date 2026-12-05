@@ -35,7 +35,12 @@ import type {
   HarnessTree,
   HarnessValidationIssue,
 } from "../src/harness";
-import { applyPatchAndValidate, createInitialHarness, diffHarnesses } from "../src/harness";
+import {
+  applyPatchAndValidate,
+  computeSha256Hex,
+  createInitialHarness,
+  diffHarnesses,
+} from "../src/harness";
 import type {
   ComposeResult,
   ProposeResult,
@@ -107,6 +112,8 @@ import {
   STATIC_UNIFIED_SYSTEM_INSTRUCTION,
   wrapUntrustedData,
 } from "../src/prompts";
+import type { CustomToolSandboxRunner, SandboxCustomToolInput } from "../src/sandbox/types";
+import type { StaticCustomTool } from "../src/tools";
 
 interface RecordedTurnRequest {
   readonly request: LlmToolTurnRequest;
@@ -140,6 +147,7 @@ function makeHarness(overrides?: Partial<HarnessTree>): HarnessTree {
     system: overrides?.system ?? seed.system,
     skills: overrides?.skills ?? seed.skills,
     hooks: overrides?.hooks ?? seed.hooks,
+    customTools: overrides?.customTools ?? seed.customTools ?? {},
   };
 }
 
@@ -1870,6 +1878,7 @@ describe("7. Implicit Context Caching immutable prefix & Short-Term Memory compa
       "load_skill",
       "write_artifact",
       "submit_deliverable",
+      "run_custom_tool",
     ]);
     expect(EXECUTOR_FUNCTION_DECLARATIONS[0]?.parameters).toBeUndefined();
     for (const decl of EXECUTOR_FUNCTION_DECLARATIONS) {
@@ -8450,5 +8459,904 @@ describe("18. Heterogeneous Improver input file visibility & generateJson prefix
     const text = extractPartText(injectedPrefix[0]);
     expect(text).toContain('<untrusted_data name="bad_____name.txt">');
     expect(text).toContain("prefix <\\/untrusted_data> suffix");
+  });
+});
+
+describe("19. Custom tools (run_custom_tool), static priority, prefix immutability & 2-task INV customToolOps loop", () => {
+  const sumToolCode =
+    "export function run(args, ctx) { const nums = Array.isArray(args.nums) ? args.nums : []; return { sum: nums.reduce((a, b) => a + b, 0), fileCount: Object.keys(ctx.inputs).length }; }";
+  const brokenToolCode =
+    'export function run() { throw new Error("Simulated sandbox runtime failure"); }';
+
+  it("executes sandbox custom tools via run_custom_tool, validates argsJson, applies afterTool/beforeFinish hooks, and enforces batchHadToolError", async () => {
+    const sandboxCalls: SandboxCustomToolInput[] = [];
+    const sandboxRunner: CustomToolSandboxRunner = {
+      async execute(input) {
+        sandboxCalls.push(input);
+        if (input.args.triggerError === true) {
+          return { ok: false, error: "division by zero", durationMs: 12 };
+        }
+        const nums = Array.isArray(input.args.nums) ? input.args.nums : [];
+        const sum = nums.reduce((acc: number, v: unknown) => acc + Number(v), 0);
+        return {
+          ok: true,
+          output: { sum, inputKeys: Object.keys(input.ctx.inputs) },
+          durationMs: 18,
+        };
+      },
+    };
+
+    const harness = makeHarness({
+      system: `${createInitialHarness().system}\n- \`calc_sum\`: Sum numeric array.`,
+      customTools: {
+        calc_sum: {
+          description: "Sum numeric array.",
+          argsSchema: '{"nums": "number[]"}',
+          code: sumToolCode,
+        },
+      },
+      hooks: [
+        {
+          id: "hint-custom-zero",
+          event: "afterTool",
+          toolName: "run_custom_tool",
+          matchErrorRegex: "division by zero",
+          appendHint: "Check divisor > 0 before invoking calc_sum.",
+        },
+        {
+          id: "require-custom-tool-call",
+          event: "beforeFinish",
+          requireToolCalled: ["run_custom_tool"],
+          blockReason: "Call run_custom_tool before submitting.",
+        },
+      ],
+    });
+
+    const { llm, recorded } = createScriptedLlmClient([
+      {
+        functionCalls: [
+          { id: "c1", name: "run_custom_tool", args: { name: "calc_sum", argsJson: "[1,2]" } },
+          { id: "c2", name: "run_custom_tool", args: { name: "missing_tool" } },
+          {
+            id: "c3",
+            name: "run_custom_tool",
+            args: { name: "calc_sum", argsJson: '{"triggerError":true}' },
+          },
+          {
+            id: "c4",
+            name: "submit_deliverable",
+            args: { summary: "Should be blocked by batchHadToolError" },
+          },
+        ],
+      },
+      {
+        functionCalls: [
+          {
+            id: "c5",
+            name: "run_custom_tool",
+            args: { name: "calc_sum", argsJson: '{"nums":[10,20,5]}' },
+          },
+          { id: "c6", name: "run_custom_tool", args: { name: "calc_sum" } },
+          { id: "c7", name: "write_artifact", args: { name: "sum.json", content: '{"sum":35}' } },
+          { id: "c8", name: "submit_deliverable", args: { summary: "Computed sum 35." } },
+        ],
+      },
+    ]);
+
+    const result = await runRollout({
+      llm,
+      harness,
+      task: "Sum the numbers.",
+      inputs: { "data.json": '{"nums":[10,20,5]}' },
+      model: DEFAULT_MODEL,
+      sandboxRunner,
+      staticTools: {},
+    });
+
+    expect(result.status).toBe("submitted");
+    expect(result.submitted).toBe(true);
+    expect(sandboxCalls).toHaveLength(3);
+    expect(sandboxCalls[0]?.ctx.inputs).toEqual({ "data.json": '{"nums":[10,20,5]}' });
+    expect(sandboxCalls[2]?.args).toEqual({});
+
+    // Check turn 1 tool responses: array argsJson rejected, missing tool lists calc_sum, sandbox error gets afterTool hint, submit rejected by batchHadToolError
+    const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
+    const turn1Resps = extractFunctionResponses(turn2Contents[turn2Contents.length - 1]);
+    expect(turn1Resps).toHaveLength(4);
+    expect(String(turn1Resps[0]?.response?.error)).toContain("plain JSON object");
+    expect(String(turn1Resps[1]?.response?.error)).toContain("Available custom tools: calc_sum");
+    expect(turn1Resps[2]?.response?.error).toBe("division by zero");
+    expect(turn1Resps[2]?.response?.hints).toEqual(["Check divisor > 0 before invoking calc_sum."]);
+    expect(String(turn1Resps[3]?.response?.error)).toContain("after a failed tool call");
+
+    // Check customToolInvocations recorded only for sandbox invocations (1 error + 2 successes)
+    expect(result.customToolInvocations).toHaveLength(3);
+    const expectedHash = computeSha256Hex(sumToolCode);
+    expect(result.customToolInvocations?.[0]).toEqual({
+      toolName: "calc_sum",
+      codeHash: expectedHash,
+      argsJson: '{"triggerError":true}',
+      ok: false,
+      error: "division by zero",
+      durationMs: 12,
+    });
+    expect(result.customToolInvocations?.[1]).toEqual({
+      toolName: "calc_sum",
+      codeHash: expectedHash,
+      argsJson: '{"nums":[10,20,5]}',
+      ok: true,
+      outputJson: '{"sum":35,"inputKeys":["data.json"]}',
+      durationMs: 18,
+    });
+    expect(result.customToolInvocations?.[2]?.argsJson).toBe("{}");
+  });
+
+  it("prioritizes static native tools over sandbox customTools without recording sandbox invocations, and handles missing sandboxRunner / static failures", async () => {
+    const sandboxExecute = vi.fn<CustomToolSandboxRunner["execute"]>();
+    const staticTools: Readonly<Record<string, StaticCustomTool>> = Object.freeze({
+      calc_sum: {
+        name: "calc_sum",
+        description: "Native static sum tool.",
+        argsSchema: '{"nums": "number[]"}',
+        run(args, ctx) {
+          const rec = isPlainObject(args) ? args : {};
+          if (rec.boom === true) {
+            throw new Error("static boom");
+          }
+          if (rec.huge === true) {
+            return "x".repeat(20_500);
+          }
+          const nums = Array.isArray(rec.nums) ? rec.nums : [];
+          return {
+            nativeSum: nums.reduce((a: number, b: unknown) => a + Number(b), 0),
+            files: Object.keys(ctx.inputs),
+          };
+        },
+      },
+    });
+
+    const harness = makeHarness({
+      system: `${createInitialHarness().system}\n- \`calc_sum\`\n- \`sandbox_only\``,
+      customTools: {
+        calc_sum: {
+          description: "Shadowed sandbox tool.",
+          argsSchema: "{}",
+          code: sumToolCode,
+        },
+        sandbox_only: {
+          description: "Requires sandbox runner.",
+          argsSchema: "{}",
+          code: sumToolCode,
+        },
+      },
+      hooks: [
+        {
+          id: "static-err-hint",
+          event: "afterTool",
+          toolName: "run_custom_tool",
+          matchErrorRegex: "static boom",
+          appendHint: "Avoid boom=true on calc_sum.",
+        },
+      ],
+    });
+
+    const { llm, recorded } = createScriptedLlmClient([
+      {
+        functionCalls: [
+          {
+            id: "s1",
+            name: "run_custom_tool",
+            args: { name: "calc_sum", argsJson: '{"nums":[3,4]}' },
+          },
+          {
+            id: "s2",
+            name: "run_custom_tool",
+            args: { name: "calc_sum", argsJson: '{"boom":true}' },
+          },
+          {
+            id: "s3",
+            name: "run_custom_tool",
+            args: { name: "calc_sum", argsJson: '{"huge":true}' },
+          },
+          {
+            id: "s4",
+            name: "run_custom_tool",
+            args: { name: "sandbox_only", argsJson: "{}" },
+          },
+        ],
+      },
+      {
+        functionCalls: [
+          { id: "s5", name: "submit_deliverable", args: { summary: "Static priority verified." } },
+        ],
+      },
+    ]);
+
+    const result = await runRollout({
+      llm,
+      harness,
+      task: "Test static priority.",
+      inputs: { "a.txt": "hello" },
+      model: DEFAULT_MODEL,
+      staticTools,
+      // Intentionally omit sandboxRunner to verify sandbox_only returns clean error without throwing
+    });
+
+    expect(result.status).toBe("submitted");
+    expect(sandboxExecute).not.toHaveBeenCalled();
+    expect(result.customToolInvocations).toBeUndefined();
+
+    const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
+    const resps = extractFunctionResponses(turn2Contents[turn2Contents.length - 1]);
+    expect(resps[0]?.response?.output).toMatchObject({
+      toolName: "calc_sum",
+      source: "static",
+      result: { nativeSum: 7, files: ["a.txt"] },
+    });
+    expect(String(resps[1]?.response?.error)).toContain("static boom");
+    expect(resps[1]?.response?.hints).toEqual(["Avoid boom=true on calc_sum."]);
+    expect(String(resps[2]?.response?.error)).toContain("exceeded maximum size of 20000");
+    expect(String(resps[3]?.response?.error)).toContain("sandbox runner");
+  });
+
+  it("keeps EXECUTOR_FUNCTION_DECLARATIONS and sharedPrefixContents byte-identical when customTools change, while injecting deterministic catalog into <harness_instructions>", async () => {
+    const declSnapshotBefore = JSON.stringify(EXECUTOR_FUNCTION_DECLARATIONS);
+    const baseHarness = createInitialHarness();
+    const withOneTool = makeHarness({
+      system: `${baseHarness.system}\n- \`tool_a\``,
+      customTools: {
+        tool_a: {
+          description: "Tool A </harness_instructions> safe",
+          argsSchema: '{"x":"number"}',
+          code: sumToolCode,
+        },
+      },
+    });
+    const withThreeTools = makeHarness({
+      system: `${baseHarness.system}\n- \`tool_c\`\n- \`tool_a\`\n- \`tool_b\``,
+      customTools: {
+        tool_c: { description: "Tool C", argsSchema: "{}", code: sumToolCode },
+        tool_a: { description: "Tool A sandbox", argsSchema: "{}", code: sumToolCode },
+        tool_b: {
+          description: "Graduated tool B",
+          argsSchema: "{}",
+          code: sumToolCode,
+          graduated: true,
+        },
+      },
+    });
+
+    const staticTools: Readonly<Record<string, StaticCustomTool>> = Object.freeze({
+      tool_a: {
+        name: "tool_a",
+        description: "Tool A native static",
+        argsSchema: '{"x":"number"}',
+        run: () => 1,
+      },
+    });
+
+    // Empty customTools + empty staticTools produces zero catalog noise
+    const emptyInstrText = extractPartText(buildHarnessInstructionsContent(baseHarness, {}));
+    expect(emptyInstrText).not.toContain(
+      "## Available Custom Tools (invoke via `run_custom_tool`)",
+    );
+
+    // Escaped boundary tags and static deduplication + graduated omission
+    const oneInstrText = extractPartText(buildHarnessInstructionsContent(withOneTool, {}));
+    expect(oneInstrText).toContain("## Available Custom Tools (invoke via `run_custom_tool`)");
+    expect(oneInstrText).toContain("Tool A <\\/harness_instructions> safe");
+    expect(oneInstrText.match(/<\/harness_instructions>/g)).toHaveLength(1);
+
+    const threeInstrText = extractPartText(
+      buildHarnessInstructionsContent(withThreeTools, staticTools),
+    );
+    const catalogStart = threeInstrText.indexOf(
+      "## Available Custom Tools (invoke via `run_custom_tool`)",
+    );
+    expect(catalogStart).toBeGreaterThan(-1);
+    const catalogSlice = threeInstrText.slice(catalogStart);
+    expect(catalogSlice).toContain("- `tool_a` [static]: Tool A native static");
+    expect(catalogSlice).not.toContain("Tool A sandbox");
+    expect(catalogSlice).not.toContain("Graduated tool B");
+    expect(catalogSlice).toContain("- `tool_c` [sandbox]: Tool C");
+    expect(catalogSlice.indexOf("`tool_a`")).toBeLessThan(catalogSlice.indexOf("`tool_c`"));
+
+    // Run rollouts across baseHarness and withOneTool: declarations & sharedPrefixContents match byte-for-byte
+    const runSingleTurn = async (harness: HarnessTree) => {
+      const { llm, recorded } = createScriptedLlmClient([
+        { functionCalls: [{ id: "sub", name: "submit_deliverable", args: { summary: "Done." } }] },
+      ]);
+      await runRollout({
+        llm,
+        harness,
+        task: "Shared task prompt.",
+        inputs: { "shared.txt": "shared input" },
+        model: DEFAULT_MODEL,
+      });
+      return recorded[0];
+    };
+
+    const rec0 = await runSingleTurn(baseHarness);
+    const rec1 = await runSingleTurn(withOneTool);
+    expect(rec0?.request.functionDeclarations).toBe(EXECUTOR_FUNCTION_DECLARATIONS);
+    expect(rec1?.request.functionDeclarations).toBe(EXECUTOR_FUNCTION_DECLARATIONS);
+    expect(JSON.stringify(EXECUTOR_FUNCTION_DECLARATIONS)).toBe(declSnapshotBefore);
+    expect(rec0?.request.systemInstruction).toBe(rec1?.request.systemInstruction);
+    expect(JSON.stringify(rec0?.contentsSnapshot.slice(0, 2))).toBe(
+      JSON.stringify(rec1?.contentsSnapshot.slice(0, 2)),
+    );
+  });
+
+  it("caps customToolInvocations at 20 per rollout, caps argsJson/error at 4,000 chars, and omits oversized (>4,000) outputJson while returning full <=20,000 output to the LLM", async () => {
+    const bigPayload = "Z".repeat(5_500);
+    const bigError = "E".repeat(5_500);
+    const bigArgs = JSON.stringify({ data: "A".repeat(5_000) });
+
+    let callIdx = 0;
+    const sandboxRunner: CustomToolSandboxRunner = {
+      async execute() {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return { ok: true, output: { text: bigPayload }, durationMs: 5 };
+        }
+        if (callIdx === 2) {
+          return { ok: false, error: bigError, durationMs: 6 };
+        }
+        return { ok: true, output: { idx: callIdx }, durationMs: 1 };
+      },
+    };
+
+    const harness = makeHarness({
+      system: `${createInitialHarness().system}\n- \`echo_tool\``,
+      customTools: {
+        echo_tool: { description: "Echo.", argsSchema: "{}", code: sumToolCode },
+      },
+    });
+
+    const calls = Array.from({ length: 23 }, (_, i) => ({
+      id: `call-${i}`,
+      name: "run_custom_tool",
+      args: {
+        name: "echo_tool",
+        argsJson: i === 0 ? bigArgs : JSON.stringify({ i }),
+      },
+    }));
+
+    const { llm, recorded } = createScriptedLlmClient([
+      { functionCalls: calls },
+      { functionCalls: [{ id: "sub", name: "submit_deliverable", args: { summary: "Done." } }] },
+    ]);
+
+    const result = await runRollout({
+      llm,
+      harness,
+      task: "Exercise invocation caps.",
+      model: DEFAULT_MODEL,
+      sandboxRunner,
+    });
+
+    expect(result.status).toBe("submitted");
+    expect(result.customToolInvocations).toHaveLength(20);
+
+    // First call had >4,000 argsJson (capped) and >4,000 outputJson (omitted so never invalid JSON),
+    // while the LLM functionResponse still received the full 5,500-char output.
+    const firstInv = result.customToolInvocations?.[0];
+    expect(firstInv?.ok).toBe(true);
+    expect((firstInv?.argsJson.length ?? 0) <= 4_000).toBe(true);
+    expect(firstInv?.outputJson).toBeUndefined();
+
+    const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
+    const resps = extractFunctionResponses(turn2Contents[turn2Contents.length - 1]);
+    const llmFirstOutput = resps[0]?.response?.output as Record<string, unknown> | undefined;
+    expect((llmFirstOutput?.result as Record<string, unknown> | undefined)?.text).toBe(bigPayload);
+
+    // Second call had >4,000 error (truncated to <=4,000)
+    const secondInv = result.customToolInvocations?.[1];
+    expect(secondInv?.ok).toBe(false);
+    expect((secondInv?.error?.length ?? 0) <= 4_000).toBe(true);
+
+    // Third call fits cleanly and stores valid JSON outputJson
+    const thirdInv = result.customToolInvocations?.[2];
+    expect(thirdInv?.ok).toBe(true);
+    expect(thirdInv?.outputJson).toBe('{"idx":3}');
+  });
+
+  it("exposes customToolOps in Propose/Compose schemas & parsers, renders Custom Tools in sharedPrefix, keeps DOM directive longer than INV, and compacts run_custom_tool in Phase B", () => {
+    // 1) Schema properties & required include customToolOps
+    const proposePatchSchema = PROPOSE_RESPONSE_SCHEMA.properties?.patch;
+    const composePatchSchema = COMPOSE_RESPONSE_SCHEMA.properties?.patch;
+    expect(proposePatchSchema?.properties?.customToolOps).toBeDefined();
+    expect(proposePatchSchema?.required).toContain("customToolOps");
+    expect(composePatchSchema?.properties?.customToolOps).toBeDefined();
+    expect(composePatchSchema?.required).toContain("customToolOps");
+
+    // 2) Parser accepts customToolOps and backward-compatibly defaults omitted customToolOps to []
+    const parsedWithTools = parseProposeOutput({
+      hypothesis: "Add calc_sum tool.",
+      patch: {
+        rationale: "Avoid arithmetic slips.",
+        system: "Use `calc_sum`.",
+        skillOps: [],
+        hookOps: [],
+        customToolOps: [
+          {
+            op: "upsert",
+            name: "calc_sum",
+            description: "Sum numbers.",
+            argsSchema: '{"nums":"number[]"}',
+            code: sumToolCode,
+          },
+        ],
+      },
+    });
+    expect(parsedWithTools.ok).toBe(true);
+    if (parsedWithTools.ok) {
+      expect(parsedWithTools.value.patch.customToolOps).toHaveLength(1);
+    }
+
+    const parsedLegacy = parseProposeOutput({
+      hypothesis: "No-op legacy payload.",
+      patch: {
+        rationale: "No changes.",
+        system: null,
+        skillOps: [],
+        hookOps: [],
+      },
+    });
+    expect(parsedLegacy.ok).toBe(true);
+    if (parsedLegacy.ok) {
+      expect(parsedLegacy.value.patch.customToolOps).toEqual([]);
+    }
+
+    const parsedInvalid = parseProposeOutput({
+      hypothesis: "Invalid customToolOps.",
+      patch: {
+        rationale: "Bad.",
+        system: null,
+        skillOps: [],
+        hookOps: [],
+        customToolOps: [{ op: "upsert", name: "calc_sum", description: "Only desc" }],
+      },
+    });
+    expect(parsedInvalid.ok).toBe(false);
+
+    // 3) Prompt rendering & Gemini 4 checkpoint invariant (DOM > INV)
+    expect(buildProposeRolePrompt("DOM").length).toBeGreaterThan(
+      buildProposeRolePrompt("INV").length,
+    );
+    expect(buildProposeRolePrompt("INV")).toContain("customToolOps");
+    expect(SHARED_IMPROVER_SYSTEM_INSTRUCTION).toContain("UNSAFE_CUSTOM_TOOL_CODE");
+    expect(STATIC_UNIFIED_SYSTEM_INSTRUCTION).toContain("run_custom_tool");
+
+    const harnessWithTool = makeHarness({
+      system: `${createInitialHarness().system}\n- \`calc_sum\``,
+      customTools: {
+        calc_sum: {
+          description: "Sum numbers.",
+          argsSchema: '{"nums":"number[]"}',
+          code: sumToolCode,
+        },
+      },
+    });
+    const sharedPrefix = buildSharedRunContextPrefix({
+      baseHarnessVersion: 2,
+      baseHarness: harnessWithTool,
+      task: "Compute sums.",
+      library: [],
+      baseRollout: {
+        status: "submitted",
+        submitted: true,
+        finalSummary: "Done.",
+        artifacts: {},
+        trajectory: "",
+        metrics: {
+          turns: 1,
+          toolCalls: 1,
+          toolErrors: 0,
+          hookBlocks: 0,
+          loadedSkills: [],
+          compactionCount: 0,
+          tokenUsage: createEmptyTokenUsageSummary(),
+        },
+      },
+    });
+    expect(sharedPrefix).toContain("### Custom Tools (1)");
+    expect(sharedPrefix).toContain("#### Custom Tool: calc_sum");
+
+    // 4) Phase B deterministic compaction summarizes run_custom_tool(name="calc_sum")
+    const compacted = compactShortTermMemoryIfNeeded(
+      [
+        { role: "user", parts: [{ text: "task" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: {
+                id: "ct1",
+                name: "run_custom_tool",
+                args: { name: "calc_sum", argsJson: `{"pad":"${"x".repeat(2_000)}"}` },
+              },
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: "ct1",
+                name: "run_custom_tool",
+                response: { output: { toolName: "calc_sum", result: 42 } },
+              },
+            },
+          ],
+        },
+        { role: "model", parts: [{ text: "tail-1" }] },
+        { role: "user", parts: [{ text: "tail-1-u" }] },
+      ],
+      0,
+      {
+        compactionTriggerChars: 500,
+        preserveHeadContents: 1,
+        preserveTailTurns: 1,
+        compactionMinSavingsChars: 100,
+      },
+    );
+    expect(compacted.compacted).toBe(true);
+    expect(compacted.phase).toBe("phase_b");
+    expect(extractPartText(compacted.contents[1])).toContain('run_custom_tool(name="calc_sum")');
+  });
+
+  it("runs a 2-task self-improvement scenario: Task 1 proposes & adopts customTool via sandbox Probe/Reflect, Task 2 rolls back broken customTool edit", async () => {
+    const sandboxRunner: CustomToolSandboxRunner = {
+      async execute(input) {
+        if (input.code.includes("Simulated sandbox runtime failure")) {
+          return { ok: false, error: "Simulated sandbox runtime failure", durationMs: 9 };
+        }
+        const nums = Array.isArray(input.args.nums) ? input.args.nums : [];
+        const sum = nums.reduce((a: number, b: unknown) => a + Number(b), 0);
+        return { ok: true, output: { total: sum }, durationMs: 14 };
+      },
+    };
+
+    // --- Task 1: Base -> INV proposes calc_total -> Probe runs sandbox -> Compose ADOPT_INV -> Final runs sandbox -> Reflect adopts v2 ---
+    const v1Harness = createInitialHarness();
+    const task1BaseRollout = await runRollout({
+      llm: createScriptedLlmClient([
+        {
+          functionCalls: [
+            {
+              id: "b1",
+              name: "write_artifact",
+              args: { name: "out.json", content: '{"total":9}' },
+            },
+            { id: "b2", name: "submit_deliverable", args: { summary: "Manual sum (wrong: 9)." } },
+          ],
+        },
+      ]).llm,
+      harness: v1Harness,
+      task: "Sum [4, 6] into out.json.",
+      inputs: { "nums.json": "[4, 6]" },
+      model: DEFAULT_MODEL,
+      sandboxRunner,
+    });
+
+    const task1SharedPrefix = buildSharedRunContextPrefix({
+      baseHarnessVersion: 1,
+      baseHarness: v1Harness,
+      task: "Sum [4, 6] into out.json.",
+      inputs: { "nums.json": "[4, 6]" },
+      library: [],
+      baseRollout: task1BaseRollout,
+    });
+
+    const invV2System = v1Harness.system.replace(
+      "## Available Custom Tools\n(none yet)",
+      "## Available Custom Tools\n- `calc_total`: Sum numeric array deterministically via run_custom_tool.",
+    );
+    const inv1 = await proposeHarness({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          hypothesis: "Adding calc_total eliminates manual addition mistakes.",
+          patch: {
+            rationale: "Add calc_total custom tool.",
+            system: invV2System,
+            skillOps: [],
+            hookOps: [],
+            customToolOps: [
+              {
+                op: "upsert",
+                name: "calc_total",
+                description: "Sum numeric array deterministically.",
+                argsSchema: '{"nums": "number[]"}',
+                code: sumToolCode,
+              },
+            ],
+          },
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      role: "INV",
+      baseHarness: v1Harness,
+      sharedPrefix: task1SharedPrefix,
+    });
+    expect(inv1.fallbackUsed).toBe(false);
+    expect(inv1.diff.changes.some((c) => c.changeId === "tool:calc_total")).toBe(true);
+
+    const dom1 = await proposeHarness({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          hypothesis: "No skill change needed.",
+          patch: {
+            rationale: "No-op.",
+            system: null,
+            skillOps: [],
+            hookOps: [],
+            customToolOps: [],
+          },
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      role: "DOM",
+      baseHarness: v1Harness,
+      sharedPrefix: task1SharedPrefix,
+    });
+
+    const runCalcTotalRollout = (harness: HarnessTree) =>
+      runRollout({
+        llm: createScriptedLlmClient([
+          {
+            functionCalls: [
+              {
+                id: "r1",
+                name: "run_custom_tool",
+                args: { name: "calc_total", argsJson: '{"nums":[4,6]}' },
+              },
+            ],
+          },
+          {
+            functionCalls: [
+              {
+                id: "r2",
+                name: "write_artifact",
+                args: { name: "out.json", content: '{"total":10}' },
+              },
+              { id: "r3", name: "submit_deliverable", args: { summary: "Exact total 10." } },
+            ],
+          },
+        ]).llm,
+        harness,
+        task: "Sum [4, 6] into out.json.",
+        inputs: { "nums.json": "[4, 6]" },
+        model: DEFAULT_MODEL,
+        sandboxRunner,
+      });
+
+    const inv1Probe = await runCalcTotalRollout(inv1.harness);
+    expect(inv1Probe.customToolInvocations?.[0]?.ok).toBe(true);
+    expect(inv1Probe.customToolInvocations?.[0]?.outputJson).toBe('{"total":10}');
+
+    const compose1 = await composeHarness({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          decision: "ADOPT_INV",
+          reasoning: "calc_total produced exact total=10 in sandbox probe.",
+          patch: null,
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      baseHarness: v1Harness,
+      sharedPrefix: task1SharedPrefix,
+      baseRollout: task1BaseRollout,
+      invResult: inv1,
+      invRollout: inv1Probe,
+      domResult: dom1,
+      domRollout: task1BaseRollout,
+    });
+    expect(compose1.decision).toBe("ADOPT_INV");
+
+    const final1 = await runCalcTotalRollout(compose1.candidateHarness);
+    const reflect1 = await reflectOnRollout({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          adoptCandidate: true,
+          adoptReasoning: "calc_total eliminated arithmetic error.",
+          attributions: [
+            { changeId: "system", verdict: "helped", observation: "Triggered calc_total." },
+            {
+              changeId: "tool:calc_total",
+              verdict: "helped",
+              observation: "Returned exact total 10.",
+            },
+          ],
+          libraryAction: "NO_ENTRY",
+          libraryEntry: null,
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      sharedPrefix: task1SharedPrefix,
+      composeResult: compose1,
+      baseRollout: task1BaseRollout,
+      finalRollout: final1,
+    });
+    expect(reflect1.adopted).toBe(true);
+    expect(reflect1.decision).toBe("adopt");
+
+    const v2Harness = compose1.candidateHarness;
+    expect(v2Harness.customTools?.calc_total?.code).toBe(sumToolCode);
+
+    // --- Task 2 (on v2): Base reuses calc_total; INV proposes broken tool edit -> Reflect marks hurt -> automatic rollback ---
+    const task2BaseRollout = await runCalcTotalRollout(v2Harness);
+    expect(task2BaseRollout.customToolInvocations?.[0]?.ok).toBe(true);
+
+    const task2SharedPrefix = buildSharedRunContextPrefix({
+      baseHarnessVersion: 2,
+      baseHarness: v2Harness,
+      task: "Sum [4, 6] into out.json.",
+      inputs: { "nums.json": "[4, 6]" },
+      library: [],
+      baseRollout: task2BaseRollout,
+    });
+    expect(task2SharedPrefix).toContain("#### Custom Tool: calc_total");
+
+    const inv2 = await proposeHarness({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          hypothesis: "Rewrite calc_total with new implementation.",
+          patch: {
+            rationale: "Modify calc_total.",
+            system: null,
+            skillOps: [],
+            hookOps: [],
+            customToolOps: [
+              {
+                op: "upsert",
+                name: "calc_total",
+                description: "Broken rewrite.",
+                argsSchema: '{"nums": "number[]"}',
+                code: brokenToolCode,
+              },
+            ],
+          },
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      role: "INV",
+      baseHarness: v2Harness,
+      sharedPrefix: task2SharedPrefix,
+    });
+    expect(inv2.diff.changes.map((c) => `${c.changeId}:${c.kind}`)).toEqual([
+      "tool:calc_total:modified",
+    ]);
+
+    const final2 = await runCalcTotalRollout(inv2.harness);
+    expect(final2.customToolInvocations?.[0]?.ok).toBe(false);
+    expect(final2.customToolInvocations?.[0]?.error).toBe("Simulated sandbox runtime failure");
+
+    const compose2: ComposeResult = {
+      decision: "ADOPT_INV",
+      reasoning: "Testing rewritten tool.",
+      candidateHarness: inv2.harness,
+      diff: inv2.diff,
+      skippedLlm: false,
+      attempts: 1,
+      fallbackUsed: false,
+      validationIssues: [],
+      tokenUsage: createEmptyTokenUsageSummary(),
+    };
+    const reflect2 = await reflectOnRollout({
+      llm: createScriptedLlmClient([], () => ({
+        rawText: "{}",
+        parsed: {
+          adoptCandidate: true, // Even if LLM erroneously says true, hurt verdict forces rollback!
+          adoptReasoning: "Tool threw runtime error.",
+          attributions: [
+            {
+              changeId: "tool:calc_total",
+              verdict: "hurt",
+              observation: "Threw Simulated sandbox runtime failure.",
+            },
+          ],
+          libraryAction: "NO_ENTRY",
+          libraryEntry: null,
+        },
+        usage: makeUsage(),
+      })).llm,
+      model: DEFAULT_MODEL,
+      sharedPrefix: task2SharedPrefix,
+      composeResult: compose2,
+      baseRollout: task2BaseRollout,
+      finalRollout: final2,
+    });
+
+    expect(reflect2.adopted).toBe(false);
+    expect(reflect2.decision).toBe("rollback");
+    expect(reflect2.guardReasons.some((r) => r.includes('"hurt"'))).toBe(true);
+  });
+
+  it("skips graduated: true customTools in sandbox execution & available-tools error, and normalizes non-finite durationMs to 0", async () => {
+    const sandboxCalls: SandboxCustomToolInput[] = [];
+    const sandboxRunner: CustomToolSandboxRunner = {
+      async execute(input) {
+        sandboxCalls.push(input);
+        return {
+          ok: true,
+          output: { echoed: input.args },
+          durationMs: input.args.inf === true ? Number.POSITIVE_INFINITY : Number.NaN,
+        };
+      },
+    };
+
+    const harness = makeHarness({
+      system: `${createInitialHarness().system}\n- \`active_tool\``,
+      customTools: {
+        active_tool: {
+          description: "Active sandbox tool.",
+          argsSchema: "{}",
+          code: sumToolCode,
+        },
+        archived_graduated: {
+          description: "Graduated tool kept in customTools.",
+          argsSchema: "{}",
+          code: sumToolCode,
+          graduated: true,
+        },
+      },
+    });
+
+    const { llm, recorded } = createScriptedLlmClient([
+      {
+        functionCalls: [
+          { id: "g1", name: "run_custom_tool", args: { name: "archived_graduated" } },
+          { id: "g2", name: "run_custom_tool", args: { name: "active_tool", argsJson: "{}" } },
+          {
+            id: "g3",
+            name: "run_custom_tool",
+            args: { name: "active_tool", argsJson: '{"inf":true}' },
+          },
+        ],
+      },
+      {
+        functionCalls: [{ id: "g4", name: "submit_deliverable", args: { summary: "Verified." } }],
+      },
+    ]);
+
+    const result = await runRollout({
+      llm,
+      harness,
+      task: "Check graduated tool exclusion and durationMs normalization.",
+      model: DEFAULT_MODEL,
+      sandboxRunner,
+      staticTools: {},
+    });
+
+    expect(result.status).toBe("submitted");
+    // archived_graduated must NOT be executed in sandbox
+    expect(sandboxCalls.map((c) => c.name)).toEqual(["active_tool", "active_tool"]);
+
+    const turn2Contents = recorded[1]?.contentsSnapshot ?? [];
+    const resps = extractFunctionResponses(turn2Contents[turn2Contents.length - 1]);
+    expect(String(resps[0]?.response?.error)).toContain(
+      'Custom tool "archived_graduated" not found',
+    );
+    expect(String(resps[0]?.response?.error)).toContain("Available custom tools: active_tool.");
+    expect(String(resps[0]?.response?.error)).not.toContain(
+      "Available custom tools: active_tool, archived_graduated",
+    );
+
+    // Non-finite durationMs (NaN & Infinity) normalized to 0 in both LLM response and customToolInvocations
+    expect(resps[1]?.response?.output).toMatchObject({ durationMs: 0 });
+    expect(resps[2]?.response?.output).toMatchObject({ durationMs: 0 });
+    expect(result.customToolInvocations?.map((i) => i.durationMs)).toEqual([0, 0]);
   });
 });

@@ -24,6 +24,8 @@ import {
 } from "../improver";
 import { createGeminiLlmClient, type LlmClient } from "../llm";
 import { STATIC_UNIFIED_SYSTEM_INSTRUCTION } from "../prompts";
+import { createToolSandboxRunner } from "../sandbox/runner";
+import type { CustomToolSandboxRunner } from "../sandbox/types";
 import {
   buildRunSharedPrefix,
   createSkippedComposeResult,
@@ -95,6 +97,13 @@ export function isUnifiedCachePoolEnabled(ctxState: WorkflowRunContextState): bo
 function createStepLlmClient(env: Env): LlmClient {
   const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY : "";
   return createGeminiLlmClient(apiKey);
+}
+
+function createStepSandboxRunner(env: Env, domain: string): CustomToolSandboxRunner | undefined {
+  if (env.TOOL_SANDBOX === undefined || env.TOOL_SANDBOX === null) {
+    return undefined;
+  }
+  return createToolSandboxRunner(env.TOOL_SANDBOX, domain);
 }
 
 async function resolveRunInputFiles(
@@ -194,6 +203,7 @@ export function executeRolloutStep(
       const unified = isUnifiedCachePoolEnabled(opts.ctxState);
 
       const llm = createStepLlmClient(env);
+      const sandboxRunner = createStepSandboxRunner(env, opts.ctxState.domain);
       const rollout = await runRollout({
         llm,
         harness: opts.harness,
@@ -202,6 +212,7 @@ export function executeRolloutStep(
         model: opts.ctxState.config.solverModel,
         maxToolTurns: opts.ctxState.config.maxToolTurns,
         maxDurationMs: ROLLOUT_SOFT_MAX_DURATION_MS,
+        ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
         ...(unified
           ? {
               systemInstructionOverride: STATIC_UNIFIED_SYSTEM_INSTRUCTION,
