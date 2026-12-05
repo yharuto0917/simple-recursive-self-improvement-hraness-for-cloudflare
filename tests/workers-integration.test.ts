@@ -2428,7 +2428,9 @@ describe("10. Custom tool invocations, graduation candidates, and mark-graduated
     const post1 = await postJson<EnqueueTaskResponse>(`/domains/${domain}/tasks`, {
       taskId: "tools-adopt-1",
       prompt: "Adopt custom tools and exercise invocations",
-      files: {},
+      files: {
+        "batch.csv": "id,val\n1,100\n",
+      },
     });
     expect(post1.res.status).toBe(202);
     const run1Id = post1.body.runId;
@@ -2614,6 +2616,9 @@ describe("10. Custom tool invocations, graduation candidates, and mark-graduated
       expect(() => JSON.parse(sample.outputJson)).not.toThrow();
       expect(sample.runId).toBe(run1Id);
       expect(sample.createdAt).toMatch(ISO_UTC_REGEX);
+      expect(sample.inputs).toEqual({
+        "batch.csv": "id,val\n1,100\n",
+      });
     }
 
     // maxFailureRate=0 excludes csv_sum (failure rate 3/50 = 0.06 > 0)

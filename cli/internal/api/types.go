@@ -491,10 +491,11 @@ type ToolCandidateStats struct {
 
 // ToolInvocationSample matches GET /domains/:domain/tools/candidates candidate.samples[].
 type ToolInvocationSample struct {
-	ArgsJSON   string `json:"argsJson"`
-	OutputJSON string `json:"outputJson"`
-	RunID      string `json:"runId"`
-	CreatedAt  string `json:"createdAt"`
+	ArgsJSON   string            `json:"argsJson"`
+	OutputJSON string            `json:"outputJson"`
+	RunID      string            `json:"runId"`
+	CreatedAt  string            `json:"createdAt"`
+	Inputs     map[string]string `json:"inputs,omitempty"`
 }
 
 // ToolCandidate matches GET /domains/:domain/tools/candidates candidates[].

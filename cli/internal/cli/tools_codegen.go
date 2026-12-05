@@ -280,6 +280,9 @@ func annotateParam(param string, tsType string) string {
 	if eqIdx >= 0 {
 		lhs := strings.TrimSpace(trimmed[:eqIdx])
 		rhs := strings.TrimSpace(trimmed[eqIdx+1:])
+		if tsType == "CustomToolContext" && strings.ReplaceAll(rhs, " ", "") == "{}" {
+			rhs = "{ inputs: {} }"
+		}
 		return fmt.Sprintf("%s: %s = %s", lhs, tsType, rhs)
 	}
 	return fmt.Sprintf("%s: %s", trimmed, tsType)
@@ -339,7 +342,12 @@ func RenderStaticToolTestFile(cand api.ToolCandidate) (string, int, int, error) 
 		b.WriteString(fmt.Sprintf("  it(%s, async () => {\n", formatBiomeStringLiteral(fmt.Sprintf("matches recorded invocation sample #%d", included))))
 		writeBiomeJSONParseVar(&b, "    ", "args", compactArgs)
 		writeBiomeJSONParseVar(&b, "    ", "expected", compactOut)
-		b.WriteString("    const actual = await tool.run(args, { inputs: {} });\n")
+		if len(sample.Inputs) > 0 {
+			writeBiomeInputsRecordVar(&b, "    ", "inputs", sample.Inputs)
+			b.WriteString("    const actual = await tool.run(args, { inputs });\n")
+		} else {
+			b.WriteString("    const actual = await tool.run(args, { inputs: {} });\n")
+		}
 		b.WriteString("    expect(actual).toEqual(expected);\n")
 		b.WriteString("  });\n")
 	}
@@ -507,8 +515,50 @@ func writeBiomeJSONParseVar(b *strings.Builder, indent string, varName string, c
 	for _, chunk := range chunks {
 		b.WriteString(fmt.Sprintf("%s    %s,\n", indent, formatBiomeStringLiteral(chunk)))
 	}
-	b.WriteString(fmt.Sprintf(`%s  ].join(""),`+"\n", indent))
+	b.WriteString(fmt.Sprintf("%s  ].join(\"\"),\n", indent))
 	b.WriteString(fmt.Sprintf("%s);\n", indent))
+}
+
+func writeBiomeInputsRecordVar(
+	b *strings.Builder,
+	indent string,
+	varName string,
+	inputs map[string]string,
+) {
+	keys := make([]string, 0, len(inputs))
+	for k := range inputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	b.WriteString(fmt.Sprintf("%sconst %s: Readonly<Record<string, string>> = {\n", indent, varName))
+	propIndent := indent + "  "
+	for _, k := range keys {
+		propKey := formatBiomePropertyKey(k)
+		val := inputs[k]
+		lit := formatBiomeStringLiteral(val)
+		single := fmt.Sprintf("%s%s: %s,", propIndent, propKey, lit)
+		if utf8.RuneCountInString(single) <= biomeLineWidth {
+			b.WriteString(single + "\n")
+			continue
+		}
+		wrappedVal := fmt.Sprintf("%s  %s,", propIndent, lit)
+		if utf8.RuneCountInString(wrappedVal) <= biomeLineWidth {
+			b.WriteString(fmt.Sprintf("%s%s:\n%s\n", propIndent, propKey, wrappedVal))
+			continue
+		}
+		chunks := splitStringForBiomeChunks(val, 68)
+		if len(chunks) <= 1 {
+			b.WriteString(fmt.Sprintf("%s%s:\n%s\n", propIndent, propKey, wrappedVal))
+			continue
+		}
+		b.WriteString(fmt.Sprintf("%s%s: [\n", propIndent, propKey))
+		for _, chunk := range chunks {
+			b.WriteString(fmt.Sprintf("%s  %s,\n", propIndent, formatBiomeStringLiteral(chunk)))
+		}
+		b.WriteString(fmt.Sprintf("%s].join(\"\"),\n", propIndent))
+	}
+	b.WriteString(fmt.Sprintf("%s};\n", indent))
 }
 
 func splitStringForBiomeChunks(s string, maxLiteralWidth int) []string {

@@ -701,10 +701,18 @@ func TestToolsGraduateBiomeComplianceWithRealBiome(t *testing.T) {
 			Name:        "2fa_parser",
 			Description: "Parses a long description exceeding one hundred columns to verify Biome-compliant property wrapping in generated TS files.",
 			ArgsSchema:  `{"token":"string","strict":"boolean"}`,
-			Code:        "export async function run(args, ctx) {\n  return { token: String(args.token ?? \"\"), count: Object.keys(ctx.inputs).length };\n}",
-			CodeHash:    api.ComputeCodeHash("export async function run(args, ctx) {\n  return { token: String(args.token ?? \"\"), count: Object.keys(ctx.inputs).length };\n}"),
+			Code:        "export async function run(args = {}, ctx = {}) {\n  return { token: String(args.token ?? \"\"), count: Object.keys(ctx.inputs).length };\n}",
+			CodeHash:    api.ComputeCodeHash("export async function run(args = {}, ctx = {}) {\n  return { token: String(args.token ?? \"\"), count: Object.keys(ctx.inputs).length };\n}"),
 			Samples: []api.ToolInvocationSample{
-				{ArgsJSON: `{"token":"123456","strict":true}`, OutputJSON: `{"token":"123456","count":0}`, RunID: testRunID},
+				{
+					ArgsJSON:   `{"token":"123456","strict":true}`,
+					OutputJSON: `{"token":"123456","count":2}`,
+					RunID:      testRunID,
+					Inputs: map[string]string{
+						"alpha.csv":      "id,value\n1,10\n",
+						"long_batch.csv": "id,sku,unit_price_cents,qty,discount_bp\nORD-101,SKU-ALPHA,1299,3,500\nORD-102,SKU-BETA,4550,2,1250\n",
+					},
+				},
 			},
 		},
 		{
@@ -741,12 +749,18 @@ func TestToolsGraduateBiomeComplianceWithRealBiome(t *testing.T) {
 		if strings.Contains(toolSrc, "${") {
 			t.Errorf("generated %s contains unescaped ${ (triggers noTemplateCurlyInString):\n%s", c.Name, toolSrc)
 		}
+		if c.Name == "2fa_parser" && !strings.Contains(toolSrc, "ctx: CustomToolContext = { inputs: {} }") {
+			t.Errorf("expected ctx = {} default parameter to normalize to { inputs: {} }:\n%s", toolSrc)
+		}
 		if c.Name == "a-b-c-d-e-f-g-h-i-j-k-l-m-n-o-p-q-r-s-t-u-v-w-xy" && !strings.Contains(toolSrc, ": StaticCustomTool =\n  {\n") {
 			t.Errorf("expected 48-char tool export const header to wrap for Biome:\n%s", toolSrc)
 		}
 		testSrc, inc, skip, err := RenderStaticToolTestFile(c)
 		if err != nil {
 			t.Fatalf("RenderStaticToolTestFile(%s): %v", c.Name, err)
+		}
+		if c.Name == "2fa_parser" && (!strings.Contains(testSrc, "const inputs: Readonly<Record<string, string>> = {") || !strings.Contains(testSrc, "await tool.run(args, { inputs });")) {
+			t.Errorf("expected 2fa_parser test to bind recorded inputs:\n%s", testSrc)
 		}
 		if c.Name == "zero-param" && (inc != 0 || skip != 1 || !strings.Contains(testSrc, "is registered in STATIC_CUSTOM_TOOLS")) {
 			t.Errorf("zero-param test expectations failed: inc=%d skip=%d\n%s", inc, skip, testSrc)

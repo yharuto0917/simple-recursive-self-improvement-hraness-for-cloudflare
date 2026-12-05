@@ -1148,6 +1148,35 @@ export function listToolCandidates(
       LIMIT ${AGENT_CONSTANTS.MAX_INVOCATIONS_PER_TOOL_HASH}
     `;
 
+    const runInputsCache = new Map<string, Readonly<Record<string, string>> | undefined>();
+    const readRunSampleInputs = (runId: string): Readonly<Record<string, string>> | undefined => {
+      if (runInputsCache.has(runId)) {
+        return runInputsCache.get(runId);
+      }
+      const runInputRows = sql<{ readonly input_json: string }>`
+        SELECT input_json
+        FROM runs
+        WHERE run_id = ${runId}
+        LIMIT 1
+      `;
+      const inputJson = runInputRows[0]?.input_json;
+      if (inputJson === undefined) {
+        runInputsCache.set(runId, undefined);
+        return undefined;
+      }
+      const parsedInput = parseRunInput(inputJson, runId);
+      const keys = Object.keys(parsedInput.files);
+      if (
+        keys.length === 0 ||
+        JSON.stringify(parsedInput.files).length > AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLE_INPUTS_CHARS
+      ) {
+        runInputsCache.set(runId, undefined);
+        return undefined;
+      }
+      runInputsCache.set(runId, parsedInput.files);
+      return parsedInput.files;
+    };
+
     const samples: CustomToolInvocationSample[] = [];
     for (const row of sampleRows) {
       if (samples.length >= AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLES) {
@@ -1159,11 +1188,13 @@ export function listToolCandidates(
       if (!isValidJsonString(row.args_json) || !isValidJsonString(row.output_json)) {
         continue;
       }
+      const sampleInputs = readRunSampleInputs(row.run_id);
       samples.push({
         argsJson: row.args_json,
         outputJson: row.output_json,
         runId: row.run_id,
         createdAt: row.created_at,
+        ...(sampleInputs !== undefined ? { inputs: sampleInputs } : {}),
       });
     }
 

@@ -245,6 +245,7 @@ export interface CustomToolInvocationSample {
   readonly outputJson: string;
   readonly runId: string;
   readonly createdAt: string;
+  readonly inputs?: Readonly<Record<string, string>>;
 }
 
 export interface CustomToolCandidate {
@@ -324,6 +325,7 @@ export const AGENT_CONSTANTS = Object.freeze({
   MAX_INVOCATIONS_PER_TOOL_HASH: 50,
   MAX_CANDIDATE_SAMPLES: 5,
   MAX_CANDIDATE_SAMPLE_JSON_CHARS: 4_000,
+  MAX_CANDIDATE_SAMPLE_INPUTS_CHARS: 32_000,
 } as const);
 
 export const RUN_STATUSES: readonly RunStatus[] = Object.freeze([
