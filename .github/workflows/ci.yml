@@ -84,7 +84,7 @@ jobs:
       - name: Go build
         if: hashFiles('cli/go.mod') != ''
         working-directory: cli
-        run: go build -o bin/h2 ./cmd/h2
+        run: go build -o bin/cf-rsi-harness ./cmd/cf-rsi-harness
 
       - name: Skip Go CLI checks (not implemented yet)
         if: hashFiles('cli/go.mod') == ''

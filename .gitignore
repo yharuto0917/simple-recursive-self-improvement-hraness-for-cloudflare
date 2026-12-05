@@ -4,3 +4,4 @@ node_modules/
 dist/
 coverage/
 worker-configuration.d.ts
+cli/bin/
