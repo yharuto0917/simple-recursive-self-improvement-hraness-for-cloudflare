@@ -113,6 +113,64 @@ export function initializeAgentSchemaAndSeed(sql: SqlQueryFn, nowIso: string): b
     )
   `;
 
+  sql`
+    CREATE TABLE IF NOT EXISTS custom_tool_invocations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+      tool_name TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      args_json TEXT NOT NULL,
+      ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+      output_json TEXT,
+      error TEXT,
+      duration_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `;
+
+  sql`
+    CREATE INDEX IF NOT EXISTS idx_custom_tool_invocations_lookup
+      ON custom_tool_invocations(tool_name, code_hash, id DESC)
+  `;
+
+  sql`
+    CREATE TABLE IF NOT EXISTS custom_tool_stats (
+      tool_name TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      total_calls INTEGER NOT NULL DEFAULT 0,
+      success_calls INTEGER NOT NULL DEFAULT 0,
+      failure_calls INTEGER NOT NULL DEFAULT 0,
+      total_duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tool_name, code_hash)
+    )
+  `;
+
+  sql`
+    INSERT OR IGNORE INTO custom_tool_stats (
+      tool_name,
+      code_hash,
+      total_calls,
+      success_calls,
+      failure_calls,
+      total_duration_ms,
+      created_at,
+      updated_at
+    )
+    SELECT
+      tool_name,
+      code_hash,
+      COUNT(*) AS total_calls,
+      COALESCE(SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END), 0) AS success_calls,
+      COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failure_calls,
+      COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+      MIN(created_at) AS created_at,
+      MAX(created_at) AS updated_at
+    FROM custom_tool_invocations
+    GROUP BY tool_name, code_hash
+  `;
+
   const versionCountRows = sql<CountRow>`
     SELECT COUNT(*) AS count FROM harness_versions
   `;

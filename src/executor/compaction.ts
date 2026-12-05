@@ -207,7 +207,7 @@ function summarizeFunctionCallForPhaseB(call: FunctionCall): string {
     const contentLen = typeof args.content === "string" ? args.content.length : 0;
     return `write_artifact(name=${JSON.stringify(fileName)}, chars=${contentLen})`;
   }
-  if (name === "read_input" || name === "load_skill") {
+  if (name === "read_input" || name === "load_skill" || name === "run_custom_tool") {
     const targetName = typeof args.name === "string" ? args.name : "?";
     return `${name}(name=${JSON.stringify(targetName)})`;
   }
@@ -332,6 +332,11 @@ function serializeFunctionCallForTranscript(call: FunctionCall): string {
   if (name === "read_input" || name === "load_skill") {
     const targetName = typeof args.name === "string" ? args.name : "?";
     return `${name}(name=${JSON.stringify(targetName)})`;
+  }
+  if (name === "run_custom_tool") {
+    const targetName = typeof args.name === "string" ? args.name : "?";
+    const argsJson = typeof args.argsJson === "string" ? args.argsJson : "{}";
+    return `run_custom_tool(name=${JSON.stringify(targetName)}, argsJson=${JSON.stringify(truncateText(argsJson, 200))})`;
   }
   if (name === "submit_deliverable") {
     const summary = typeof args.summary === "string" ? args.summary : "";

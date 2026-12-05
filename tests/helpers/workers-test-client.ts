@@ -1,7 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { expect } from "vitest";
 import type { DomainHarnessAgent, RunDetailResponse } from "../../src/agent";
-import type { RolloutResult } from "../../src/executor";
+import type { CustomToolInvocationRecord, RolloutResult } from "../../src/executor/types";
 import { type HarnessTree, validateHarness } from "../../src/harness";
 import type { TokenUsageSummary } from "../../src/llm";
 
@@ -254,12 +254,14 @@ export function makeRolloutResult(
   summary: string,
   tokenUsage: TokenUsageSummary,
   artifacts: Readonly<Record<string, string>> = { "output.md": summary },
+  customToolInvocations?: readonly CustomToolInvocationRecord[],
 ): RolloutResult {
   return {
     status: "submitted",
     submitted: true,
     finalSummary: summary,
     artifacts,
+    ...(customToolInvocations !== undefined ? { customToolInvocations } : {}),
     trajectory: `[assistant] ${summary}`,
     metrics: {
       turns: tokenUsage.llmCalls,
@@ -294,6 +296,7 @@ export function makeCandidateV2Harness(base: HarnessTree): HarnessTree {
         blockReason: "Write output.json before calling submit_deliverable.",
       },
     ],
+    customTools: {},
   };
 
   const validation = validateHarness(candidate);

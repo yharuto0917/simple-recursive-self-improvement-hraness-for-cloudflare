@@ -15,6 +15,7 @@ import {
   createFunctionResponsePart,
   createVirtualWorkspace,
   EXECUTOR_FUNCTION_DECLARATIONS,
+  executeCustomToolCall,
   executeStandardTool,
   STATIC_SOLVER_SYSTEM_INSTRUCTION,
 } from "./tools";
@@ -29,6 +30,7 @@ import {
   formatViolationSummary,
 } from "./trajectory";
 import {
+  type CustomToolInvocationRecord,
   EXECUTOR_LIMITS,
   type RolloutResult,
   type RolloutStatus,
@@ -61,6 +63,7 @@ export type {
   CompactShortTermMemoryResult,
   CompactShortTermMemoryWithLlmParams,
   CompactShortTermMemoryWithLlmResult,
+  CustomToolInvocationRecord,
   InlineInputOptions,
   InputEntry,
   RolloutArtifactMetadata,
@@ -92,14 +95,22 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
       ? Math.max(0, params.maxDurationMs)
       : undefined;
   const startedAt = maxDurationMs !== undefined ? now() : 0;
-  const workspace = createVirtualWorkspace(params.inputs, params.harness.skills);
+  const workspace = createVirtualWorkspace(
+    params.inputs,
+    params.harness.skills,
+    params.harness.customTools,
+    params.staticTools,
+  );
 
   const sharedPrefixContents = buildSharedInputPrefixContents(
     params.task,
     workspace.sortedInputEntries,
     params.inlineInputOptions,
   );
-  const harnessInstructionsContent = buildHarnessInstructionsContent(params.harness);
+  const harnessInstructionsContent = buildHarnessInstructionsContent(
+    params.harness,
+    params.staticTools,
+  );
   const initialContents: readonly Content[] = [...sharedPrefixContents, harnessInstructionsContent];
   const initialPrefixLength = initialContents.length;
   let contents: readonly Content[] = initialContents;
@@ -107,6 +118,7 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
   const succeededTools = new Set<ToolName>();
   const trajectoryEvents: TrajectoryEvent[] = [];
   const tokenUsages: TokenUsage[] = [];
+  const customToolInvocations: CustomToolInvocationRecord[] = [];
 
   let turns = 0;
   let toolCalls = 0;
@@ -122,6 +134,9 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
     submitted: status === "submitted",
     finalSummary: status === "submitted" ? finalSummary : null,
     artifacts: buildArtifactsRecord(workspace.artifacts),
+    ...(customToolInvocations.length > 0
+      ? { customToolInvocations: [...customToolInvocations] }
+      : {}),
     trajectory: formatTrajectory(trajectoryEvents),
     metrics: {
       turns,
@@ -308,7 +323,25 @@ export async function runRollout(params: RunRolloutParams): Promise<RolloutResul
         continue;
       }
 
-      const outcome = executeStandardTool(workspace, callName, call.args);
+      let outcome: ReturnType<typeof executeStandardTool>;
+      if (callName === "run_custom_tool") {
+        const customCall = await executeCustomToolCall({
+          workspace,
+          args: call.args,
+          ...(params.sandboxRunner !== undefined ? { sandboxRunner: params.sandboxRunner } : {}),
+          now,
+        });
+        if (
+          customCall.invocation !== undefined &&
+          customToolInvocations.length < EXECUTOR_LIMITS.MAX_CUSTOM_TOOL_INVOCATIONS_PER_ROLLOUT
+        ) {
+          customToolInvocations.push(customCall.invocation);
+        }
+        outcome = customCall.outcome;
+      } else {
+        outcome = executeStandardTool(workspace, callName, call.args);
+      }
+
       if (outcome.ok) {
         succeededTools.add(outcome.toolName);
         trajectoryEvents.push(formatObservationEvent(callName, outcome.output));

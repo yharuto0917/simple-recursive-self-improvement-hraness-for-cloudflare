@@ -2,6 +2,7 @@ import {
   type DeclarativeHook,
   HARNESS_LIMITS,
   type HarnessChange,
+  type HarnessCustomTool,
   type HarnessDiff,
   type HarnessSkill,
   type HarnessTree,
@@ -21,6 +22,13 @@ function getOwnSkill(
   key: string,
 ): HarnessSkill | undefined {
   return Object.hasOwn(skills, key) ? skills[key] : undefined;
+}
+
+function getOwnCustomTool(
+  customTools: Readonly<Record<string, HarnessCustomTool>>,
+  key: string,
+): HarnessCustomTool | undefined {
+  return Object.hasOwn(customTools, key) ? customTools[key] : undefined;
 }
 
 function compareStrings(a: string, b: string): number {
@@ -292,6 +300,17 @@ function serializeSkillForDiff(skill: HarnessSkill): string {
   return `description: ${skill.description}\n\n${skill.body}`;
 }
 
+function serializeCustomToolForDiff(tool: HarnessCustomTool): string {
+  const lines: string[] = [
+    `description: ${tool.description}`,
+    `argsSchema: ${tool.argsSchema}`,
+    ...(tool.graduated === true ? ["graduated: true"] : []),
+    "",
+    tool.code,
+  ];
+  return lines.join("\n");
+}
+
 function serializeHookForDiff(hook: DeclarativeHook): string {
   if (hook.event === "beforeFinish") {
     return JSON.stringify(
@@ -429,6 +448,53 @@ export function diffHarnesses(before: HarnessTree, after: HarnessTree): HarnessD
         changeId: `hook:${id}`,
         kind: "modified",
         summary: `Modified ${next.event} hook "${id}" (+${addedLines}/-${removedLines} lines)`,
+        detail: diff,
+      });
+    }
+  }
+
+  const beforeCustomTools = before.customTools ?? {};
+  const afterCustomTools = after.customTools ?? {};
+  const allCustomToolKeys = Array.from(
+    new Set([...Object.keys(beforeCustomTools), ...Object.keys(afterCustomTools)]),
+  ).sort(compareStrings);
+
+  for (const key of allCustomToolKeys) {
+    const prev = getOwnCustomTool(beforeCustomTools, key);
+    const next = getOwnCustomTool(afterCustomTools, key);
+
+    if (prev === undefined && next !== undefined) {
+      const { diff, addedLines } = formatUnifiedLineDiff("", serializeCustomToolForDiff(next));
+      changes.push({
+        changeId: `tool:${key}`,
+        kind: "added",
+        summary: `Added custom tool "${key}" (+${addedLines} lines)`,
+        detail: diff,
+      });
+    } else if (prev !== undefined && next === undefined) {
+      const { diff, removedLines } = formatUnifiedLineDiff(serializeCustomToolForDiff(prev), "");
+      changes.push({
+        changeId: `tool:${key}`,
+        kind: "removed",
+        summary: `Removed custom tool "${key}" (-${removedLines} lines)`,
+        detail: diff,
+      });
+    } else if (
+      prev !== undefined &&
+      next !== undefined &&
+      (prev.description !== next.description ||
+        prev.argsSchema !== next.argsSchema ||
+        prev.code !== next.code ||
+        Boolean(prev.graduated) !== Boolean(next.graduated))
+    ) {
+      const { diff, addedLines, removedLines } = formatUnifiedLineDiff(
+        serializeCustomToolForDiff(prev),
+        serializeCustomToolForDiff(next),
+      );
+      changes.push({
+        changeId: `tool:${key}`,
+        kind: "modified",
+        summary: `Modified custom tool "${key}" (+${addedLines}/-${removedLines} lines)`,
         detail: diff,
       });
     }

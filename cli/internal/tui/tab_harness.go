@@ -12,10 +12,12 @@ import (
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
 )
 
-// HarnessTab owns state, version selection, 4 subtabs, and viewport rendering for [2] Harness.
+// HarnessTab owns state, version selection, 5 subtabs, and viewport rendering for [2] Harness.
 type HarnessTab struct {
 	resp              api.HarnessResponse
 	loaded            bool
+	candidates        map[string]api.ToolCandidate
+	candidatesLoaded  bool
 	selected          int
 	listOffset        int
 	subTab            HarnessSubTab
@@ -98,6 +100,29 @@ func (t *HarnessTab) SetData(resp api.HarnessResponse) {
 	t.clampListOffset()
 	changed := prevVer < 0 || t.resp.Versions[t.selected].Version != prevVer
 	t.syncViewportContent(changed)
+}
+
+// SetToolCandidates updates the active graduation candidate metadata and refreshes the Tools subtab.
+func (t *HarnessTab) SetToolCandidates(resp api.ToolCandidatesResponse) {
+	next := make(map[string]api.ToolCandidate, len(resp.Candidates))
+	for _, c := range resp.Candidates {
+		next[c.Name] = c
+	}
+	t.candidates = next
+	t.candidatesLoaded = true
+	if t.subTab == HarnessSubTools {
+		t.syncViewportContent(false)
+	}
+}
+
+// CandidatesLoaded reports whether tool graduation candidates have been fetched for the current view.
+func (t HarnessTab) CandidatesLoaded() bool {
+	return t.candidatesLoaded
+}
+
+// MarkToolCandidatesStale clears the loaded flag so the next visit to the Tools subtab fetches fresh data.
+func (t *HarnessTab) MarkToolCandidatesStale() {
+	t.candidatesLoaded = false
 }
 
 // ActiveVersion returns the currently active harness version, or 0 if not yet loaded.
@@ -318,7 +343,7 @@ func (t HarnessTab) RenderDetail() string {
 		if !t.loaded {
 			return t.theme.Muted.Render("Loading harness details...")
 		}
-		return t.theme.Muted.Render("Select a harness version to inspect diff, system prompt, skills, and hooks.")
+		return t.theme.Muted.Render("Select a harness version to inspect diff, system prompt, skills, hooks, and tools.")
 	}
 
 	divider := t.theme.Muted.Render(strings.Repeat("─", maxInt(1, t.detailInnerWidth)))
@@ -362,7 +387,7 @@ func (t *HarnessTab) syncViewportContent(resetTop bool) {
 	t.viewport.SetHeight(vpHeight)
 
 	tree := resolveHarnessTree(v, t.resp.Current)
-	content := renderHarnessSubTabContent(t.subTab, v, tree, t.theme)
+	content := renderHarnessSubTabContent(t.subTab, v, tree, t.candidates, t.candidatesLoaded, t.theme)
 	t.viewport.SetContent(content)
 	if resetTop {
 		t.viewport.GotoTop()
@@ -399,6 +424,8 @@ func renderHarnessSubTabContent(
 	sub HarnessSubTab,
 	v api.HarnessVersionSummary,
 	tree *api.HarnessTree,
+	candidates map[string]api.ToolCandidate,
+	candidatesLoaded bool,
 	theme render.Theme,
 ) string {
 	switch sub {
@@ -410,6 +437,8 @@ func renderHarnessSubTabContent(
 		return renderHarnessSkillsContent(tree, theme)
 	case HarnessSubHooks:
 		return renderHarnessHooksContent(tree, theme)
+	case HarnessSubTools:
+		return renderHarnessToolsContent(v, tree, candidates, candidatesLoaded, theme)
 	default:
 		return renderHarnessDiffContent(v, theme)
 	}
@@ -559,6 +588,132 @@ func renderHarnessHooksContent(tree *api.HarnessTree, theme render.Theme) string
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderHarnessToolsContent(
+	v api.HarnessVersionSummary,
+	tree *api.HarnessTree,
+	candidates map[string]api.ToolCandidate,
+	candidatesLoaded bool,
+	theme render.Theme,
+) string {
+	if tree == nil {
+		return theme.Muted.Render("Harness snapshot unavailable for this version (fetch with includeHarness=true).")
+	}
+
+	names := make([]string, 0, len(tree.CustomTools))
+	totalChars := 0
+	for name, tool := range tree.CustomTools {
+		names = append(names, name)
+		totalChars += api.UTF16Len(tool.Description) + api.UTF16Len(tool.ArgsSchema) + api.UTF16Len(tool.Code)
+	}
+	sort.Strings(names)
+
+	ratio := float64(totalChars) / float64(api.MaxCustomToolsTotalChars)
+	gauge := renderLimitGauge(totalChars, api.MaxCustomToolsTotalChars, "chars", ratio, theme)
+
+	var b strings.Builder
+	b.WriteString(theme.SectionTitle.Render(fmt.Sprintf("Custom Tools (%d / %d)", len(names), api.MaxCustomTools)))
+	b.WriteString("  ")
+	b.WriteString(gauge)
+	b.WriteString("\n")
+
+	if len(names) == 0 {
+		b.WriteString("\n")
+		b.WriteString(theme.Muted.Render("No custom tools defined in this harness version."))
+		return b.String()
+	}
+
+	for _, name := range names {
+		tool := tree.CustomTools[name]
+		toolChars := api.UTF16Len(tool.Description) + api.UTF16Len(tool.ArgsSchema) + api.UTF16Len(tool.Code)
+		toolHash := api.ComputeCodeHash(tool.Code)
+
+		cand, hasCand := matchToolCandidateForVersion(v, name, tool, toolHash, candidates)
+
+		b.WriteString("\n")
+		b.WriteString(theme.Accent.Render("## " + name))
+		b.WriteString("  ")
+		switch {
+		case tool.Graduated:
+			b.WriteString(theme.Info.Render("[GRADUATED]"))
+		case hasCand:
+			b.WriteString(theme.Success.Render("[GRADUATION CANDIDATE]"))
+		default:
+			b.WriteString(theme.Muted.Render("[SANDBOX]"))
+		}
+		b.WriteString("  ")
+		b.WriteString(theme.Muted.Render(fmt.Sprintf("(%s chars)", render.FormatInt(toolChars))))
+		b.WriteString("\n")
+
+		writeKV(&b, "Description", tool.Description, theme)
+		writeKV(&b, "Args Schema", tool.ArgsSchema, theme)
+		shortHash := toolHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		writeKV(&b, "Code Hash", shortHash, theme)
+
+		if hasCand {
+			rate := "-"
+			if cand.Stats.TotalCalls > 0 {
+				rate = render.FormatPercent(float64(cand.Stats.SuccessCalls) / float64(cand.Stats.TotalCalls))
+			}
+			statsText := fmt.Sprintf(
+				"calls=%d (ok=%d fail=%d rate=%s)  avg=%.1fms",
+				cand.Stats.TotalCalls,
+				cand.Stats.SuccessCalls,
+				cand.Stats.FailureCalls,
+				rate,
+				cand.Stats.AvgDurationMs,
+			)
+			writeKV(&b, "Stats", statsText, theme)
+			writeKV(&b, "Evidence", fmt.Sprintf("helped=%d  samples=%d", cand.Stats.HelpedRuns, len(cand.Samples)), theme)
+			writeKV(&b, "Graduate", "cf-rsi-harness tools graduate "+name, theme)
+		} else if !tool.Graduated && v.IsActive && !candidatesLoaded {
+			writeKV(&b, "Stats", theme.Muted.Render("Loading graduation stats..."), theme)
+		}
+
+		b.WriteString(theme.Label.Render("Code:"))
+		b.WriteString("\n")
+		if strings.TrimSpace(tool.Code) == "" {
+			b.WriteString(theme.Muted.Render("  (empty)"))
+			b.WriteString("\n")
+		} else {
+			for _, line := range strings.Split(strings.TrimRight(strings.ReplaceAll(tool.Code, "\r\n", "\n"), "\n"), "\n") {
+				b.WriteString("  ")
+				b.WriteString(theme.Value.Render(line))
+				b.WriteString("\n")
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func matchToolCandidateForVersion(
+	v api.HarnessVersionSummary,
+	toolName string,
+	tool api.HarnessCustomTool,
+	toolHash string,
+	candidates map[string]api.ToolCandidate,
+) (api.ToolCandidate, bool) {
+	if tool.Graduated || len(candidates) == 0 {
+		return api.ToolCandidate{}, false
+	}
+	cand, ok := candidates[toolName]
+	if !ok {
+		return api.ToolCandidate{}, false
+	}
+	if cand.CodeHash != "" {
+		if cand.CodeHash != toolHash {
+			return api.ToolCandidate{}, false
+		}
+		return cand, true
+	}
+	if !v.IsActive {
+		return api.ToolCandidate{}, false
+	}
+	return cand, true
 }
 
 func renderLimitGauge(used, limit int, unit string, ratio float64, theme render.Theme) string {

@@ -1546,7 +1546,7 @@ describe("A-2 Scenario 3: Runtime model & maxToolTurns config override propagati
       });
     }
     expect(Object.isFrozen(UNIFIED_FUNCTION_DECLARATIONS)).toBe(true);
-    expect(UNIFIED_FUNCTION_DECLARATIONS).toHaveLength(8);
+    expect(UNIFIED_FUNCTION_DECLARATIONS).toHaveLength(9);
     expect(
       isUnifiedCachePoolEnabled({
         runId: "r-check",

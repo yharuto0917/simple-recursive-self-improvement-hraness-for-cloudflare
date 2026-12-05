@@ -11,14 +11,25 @@ export default defineConfig({
         test: {
           name: "unit",
           environment: "node",
-          include: ["tests/harness.test.ts", "tests/loop.test.ts", "tests/workflow-logic.test.ts"],
+          include: [
+            "tests/harness.test.ts",
+            "tests/loop.test.ts",
+            "tests/workflow-logic.test.ts",
+            "tests/sandbox.test.ts",
+            "tests/tools/**/*.test.ts",
+          ],
+          server: {
+            deps: {
+              inline: ["@cloudflare/sandbox"],
+            },
+          },
         },
       },
       {
         plugins: [
           cloudflareTest({
             wrangler: {
-              configPath: "./wrangler.jsonc",
+              configPath: "./wrangler.test.jsonc",
             },
             miniflare: {
               bindings: {

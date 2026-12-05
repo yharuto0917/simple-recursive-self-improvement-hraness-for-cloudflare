@@ -4,7 +4,9 @@ export {
   handleGetHarness,
   handleGetLibrary,
   handleGetRun,
+  handleGetToolCandidates,
   handleListRuns,
+  handleMarkToolGraduated,
   handlePatchConfig,
 } from "./handlers";
 export {
@@ -35,9 +37,12 @@ export {
   HTTP_VALIDATION_LIMITS,
   parseBooleanQueryParam,
   parseIntQueryParam,
+  parseNumberQueryParam,
   type ValidationResult,
   validateConfigPatchBody,
   validateDomainParam,
   validateEnqueueTaskBody,
+  validateMarkToolGraduatedBody,
   validateRunIdParam,
+  validateToolNameParam,
 } from "./validators";

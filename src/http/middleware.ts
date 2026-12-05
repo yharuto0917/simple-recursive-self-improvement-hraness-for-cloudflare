@@ -6,7 +6,15 @@ import { validateDomainParam } from "./validators";
 
 export type DomainAgentStub = Pick<
   DomainHarnessAgent,
-  "enqueueTask" | "listRuns" | "getRun" | "getHarness" | "getLibrary" | "getConfig" | "updateConfig"
+  | "enqueueTask"
+  | "listRuns"
+  | "getRun"
+  | "getHarness"
+  | "getLibrary"
+  | "getConfig"
+  | "updateConfig"
+  | "getToolCandidates"
+  | "markToolGraduated"
 >;
 export type ResolveDomainAgent = () => Promise<DomainAgentStub>;
 

@@ -48,9 +48,12 @@ const (
 
 	ErrCodeInvalidDomain    = "INVALID_DOMAIN"
 	ErrCodeInvalidRequest   = "INVALID_REQUEST"
+	ErrCodeValidationError  = "VALIDATION_ERROR"
 	ErrCodePayloadTooLarge  = "PAYLOAD_TOO_LARGE"
 	ErrCodeNotFound         = "NOT_FOUND"
 	ErrCodeRunNotFound      = "RUN_NOT_FOUND"
+	ErrCodeToolNotFound     = "TOOL_NOT_FOUND"
+	ErrCodeConflict         = "CONFLICT"
 	ErrCodeMethodNotAllowed = "METHOD_NOT_ALLOWED"
 	ErrCodeInternalError    = "INTERNAL_ERROR"
 )
@@ -316,15 +319,27 @@ type RolloutArtifactMetadata struct {
 	SHA256 string `json:"sha256"`
 }
 
+// CustomToolInvocation matches src/executor/types.ts CustomToolInvocationRecord.
+type CustomToolInvocation struct {
+	ToolName   string  `json:"toolName"`
+	CodeHash   string  `json:"codeHash"`
+	ArgsJSON   string  `json:"argsJson"`
+	OK         bool    `json:"ok"`
+	OutputJSON *string `json:"outputJson,omitempty"`
+	Error      *string `json:"error,omitempty"`
+	DurationMs int     `json:"durationMs"`
+}
+
 // RolloutResult matches src/executor/types.ts RolloutResult.
 type RolloutResult struct {
-	Status           string                             `json:"status"`
-	Submitted        bool                               `json:"submitted"`
-	FinalSummary     *string                            `json:"finalSummary"`
-	Artifacts        map[string]string                  `json:"artifacts"`
-	ArtifactMetadata map[string]RolloutArtifactMetadata `json:"artifactMetadata,omitempty"`
-	Trajectory       string                             `json:"trajectory"`
-	Metrics          RolloutMetrics                     `json:"metrics"`
+	Status                string                             `json:"status"`
+	Submitted             bool                               `json:"submitted"`
+	FinalSummary          *string                            `json:"finalSummary"`
+	Artifacts             map[string]string                  `json:"artifacts"`
+	ArtifactMetadata      map[string]RolloutArtifactMetadata `json:"artifactMetadata,omitempty"`
+	Trajectory            string                             `json:"trajectory"`
+	Metrics               RolloutMetrics                     `json:"metrics"`
+	CustomToolInvocations []CustomToolInvocation             `json:"customToolInvocations,omitempty"`
 }
 
 // HarnessSkill matches src/harness/types.ts HarnessSkill.
@@ -352,11 +367,20 @@ type HarnessHook struct {
 	AppendHint           string               `json:"appendHint,omitempty"`
 }
 
+// HarnessCustomTool matches src/harness/types.ts HarnessCustomTool.
+type HarnessCustomTool struct {
+	Description string `json:"description"`
+	ArgsSchema  string `json:"argsSchema"`
+	Code        string `json:"code"`
+	Graduated   bool   `json:"graduated,omitempty"`
+}
+
 // HarnessTree matches src/harness/types.ts HarnessTree.
 type HarnessTree struct {
-	System string                  `json:"system"`
-	Skills map[string]HarnessSkill `json:"skills"`
-	Hooks  []HarnessHook           `json:"hooks"`
+	System      string                       `json:"system"`
+	Skills      map[string]HarnessSkill      `json:"skills"`
+	Hooks       []HarnessHook                `json:"hooks"`
+	CustomTools map[string]HarnessCustomTool `json:"customTools,omitempty"`
 }
 
 // HarnessEdit matches src/harness/types.ts HarnessChange.
@@ -454,4 +478,55 @@ type ReflectOutput struct {
 	Attributions   []ReflectAttribution `json:"attributions"`
 	LibraryAction  string               `json:"libraryAction"` // COMMIT | NO_ENTRY
 	LibraryEntry   *LibraryEntryInput   `json:"libraryEntry,omitempty"`
+}
+
+// ToolCandidateStats matches GET /domains/:domain/tools/candidates candidate.stats.
+type ToolCandidateStats struct {
+	TotalCalls    int     `json:"totalCalls"`
+	SuccessCalls  int     `json:"successCalls"`
+	FailureCalls  int     `json:"failureCalls"`
+	AvgDurationMs float64 `json:"avgDurationMs"`
+	HelpedRuns    int     `json:"helpedRuns"`
+}
+
+// ToolInvocationSample matches GET /domains/:domain/tools/candidates candidate.samples[].
+type ToolInvocationSample struct {
+	ArgsJSON   string            `json:"argsJson"`
+	OutputJSON string            `json:"outputJson"`
+	RunID      string            `json:"runId"`
+	CreatedAt  string            `json:"createdAt"`
+	Inputs     map[string]string `json:"inputs,omitempty"`
+}
+
+// ToolCandidate matches GET /domains/:domain/tools/candidates candidates[].
+type ToolCandidate struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	ArgsSchema  string                 `json:"argsSchema"`
+	Code        string                 `json:"code"`
+	CodeHash    string                 `json:"codeHash"`
+	Stats       ToolCandidateStats     `json:"stats"`
+	Samples     []ToolInvocationSample `json:"samples"`
+}
+
+// ToolCandidatesResponse matches GET /domains/:domain/tools/candidates.
+type ToolCandidatesResponse struct {
+	Domain     string          `json:"domain"`
+	Candidates []ToolCandidate `json:"candidates"`
+}
+
+// MarkToolGraduatedRequest is the body for POST /domains/:domain/tools/:toolName/mark-graduated.
+type MarkToolGraduatedRequest struct {
+	ExpectedCodeHash      string `json:"expectedCodeHash"`
+	PRURL                 string `json:"prUrl,omitempty"`
+	RemoveFromCustomTools *bool  `json:"removeFromCustomTools,omitempty"`
+}
+
+// MarkToolGraduatedResponse matches POST /domains/:domain/tools/:toolName/mark-graduated.
+type MarkToolGraduatedResponse struct {
+	Domain          string `json:"domain"`
+	ToolName        string `json:"toolName"`
+	PreviousVersion int    `json:"previousVersion"`
+	NewVersion      int    `json:"newVersion"`
+	GraduatedAt     string `json:"graduatedAt"`
 }

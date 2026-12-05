@@ -130,9 +130,27 @@ function createHarnessPatchSchema(options?: {
           ],
         },
       },
+      customToolOps: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            op: {
+              type: Type.STRING,
+              enum: ["upsert", "delete"],
+            },
+            name: { type: Type.STRING },
+            description: { type: Type.STRING, nullable: true },
+            argsSchema: { type: Type.STRING, nullable: true },
+            code: { type: Type.STRING, nullable: true },
+          },
+          required: ["op", "name"],
+          propertyOrdering: ["op", "name", "description", "argsSchema", "code"],
+        },
+      },
     },
-    required: ["rationale", "skillOps", "hookOps"],
-    propertyOrdering: ["rationale", "system", "skillOps", "hookOps"],
+    required: ["rationale", "skillOps", "hookOps", "customToolOps"],
+    propertyOrdering: ["rationale", "system", "skillOps", "hookOps", "customToolOps"],
   };
 }
 

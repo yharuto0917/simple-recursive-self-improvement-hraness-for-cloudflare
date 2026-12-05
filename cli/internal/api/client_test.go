@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -401,6 +402,99 @@ func TestClientAllSevenEndpoints(t *testing.T) {
 			t.Errorf("unexpected PatchConfig response: %+v", patched)
 		}
 	})
+
+	t.Run("ListToolCandidates", func(t *testing.T) {
+		var seenQueries []string
+		codeHash := ComputeCodeHash("export function run(args) { return { ok: true }; }")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/domains/demo-1/tools/candidates" {
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			}
+			seenQueries = append(seenQueries, r.URL.RawQuery)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"domain": "demo-1",
+				"candidates": [{
+					"name": "csv-sum",
+					"description": "Sum numeric CSV values",
+					"argsSchema": "{\"values\":\"number[]\"}",
+					"code": "export function run(args) { return { ok: true }; }",
+					"codeHash": "` + codeHash + `",
+					"stats": {
+						"totalCalls": 5,
+						"successCalls": 5,
+						"failureCalls": 0,
+						"avgDurationMs": 12.5,
+						"helpedRuns": 2
+					},
+					"samples": [{
+						"argsJson": "{\"values\":[1,2,3]}",
+						"outputJson": "{\"sum\":6}",
+						"runId": "` + testRunID + `",
+						"createdAt": "2026-01-01T00:05:00Z"
+					}]
+				}]
+			}`))
+		}))
+		defer srv.Close()
+
+		c, _ := NewClient(srv.URL)
+		if _, err := c.ListToolCandidates(context.Background(), "demo-1", ListToolCandidatesOptions{}); err != nil {
+			t.Fatalf("ListToolCandidates default failed: %v", err)
+		}
+		zeroRate := 0.0
+		res, err := c.ListToolCandidates(context.Background(), "demo-1", ListToolCandidatesOptions{
+			MinSuccesses:   5,
+			MaxFailureRate: &zeroRate,
+		})
+		if err != nil {
+			t.Fatalf("ListToolCandidates explicit zero maxFailureRate failed: %v", err)
+		}
+		if len(seenQueries) != 2 || seenQueries[0] != "" || seenQueries[1] != "maxFailureRate=0&minSuccesses=5" {
+			t.Errorf("unexpected queries: %v", seenQueries)
+		}
+		if res.Domain != "demo-1" || len(res.Candidates) != 1 || res.Candidates[0].Name != "csv-sum" || res.Candidates[0].Stats.AvgDurationMs != 12.5 || len(res.Candidates[0].Samples) != 1 {
+			t.Errorf("unexpected ListToolCandidates response: %+v", res)
+		}
+	})
+
+	t.Run("MarkToolGraduated", func(t *testing.T) {
+		var gotBody string
+		codeHash := ComputeCodeHash("export function run() { return 1; }")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/domains/demo-1/tools/csv-sum/mark-graduated" {
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			}
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = string(raw)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"domain": "demo-1",
+				"toolName": "csv-sum",
+				"previousVersion": 3,
+				"newVersion": 4,
+				"graduatedAt": "2026-01-01T00:30:00Z"
+			}`))
+		}))
+		defer srv.Close()
+
+		c, _ := NewClient(srv.URL)
+		removeFalse := false
+		res, err := c.MarkToolGraduated(context.Background(), "demo-1", "csv-sum", MarkToolGraduatedRequest{
+			ExpectedCodeHash:      codeHash,
+			PRURL:                 "https://github.com/org/repo/pull/99",
+			RemoveFromCustomTools: &removeFalse,
+		})
+		if err != nil {
+			t.Fatalf("MarkToolGraduated failed: %v", err)
+		}
+		if !strings.Contains(gotBody, `"expectedCodeHash":"`+codeHash+`"`) || !strings.Contains(gotBody, `"removeFromCustomTools":false`) || !strings.Contains(gotBody, `"prUrl":"https://github.com/org/repo/pull/99"`) {
+			t.Errorf("unexpected mark-graduated request body: %s", gotBody)
+		}
+		if res.PreviousVersion != 3 || res.NewVersion != 4 || res.ToolName != "csv-sum" {
+			t.Errorf("unexpected MarkToolGraduatedResponse: %+v", res)
+		}
+	})
 }
 
 func TestClientStructuredAndNonJSONAPIErrors(t *testing.T) {
@@ -413,7 +507,9 @@ func TestClientStructuredAndNonJSONAPIErrors(t *testing.T) {
 	}{
 		{"400", http.StatusBadRequest, `{"error":{"code":"INVALID_REQUEST","message":"bad param"}}`, ErrCodeInvalidRequest, "bad param"},
 		{"404", http.StatusNotFound, `{"error":{"code":"RUN_NOT_FOUND","message":"run missing"}}`, ErrCodeRunNotFound, "run missing"},
+		{"404_tool", http.StatusNotFound, `{"error":{"code":"TOOL_NOT_FOUND","message":"tool missing"}}`, ErrCodeToolNotFound, "tool missing"},
 		{"405", http.StatusMethodNotAllowed, `{"error":{"code":"METHOD_NOT_ALLOWED","message":"method blocked"}}`, ErrCodeMethodNotAllowed, "method blocked"},
+		{"409_conflict", http.StatusConflict, `{"error":{"code":"CONFLICT","message":"codeHash mismatch"}}`, ErrCodeConflict, "codeHash mismatch"},
 		{"413", http.StatusRequestEntityTooLarge, `{"error":{"code":"PAYLOAD_TOO_LARGE","message":"too big"}}`, ErrCodePayloadTooLarge, "too big"},
 		{"500", http.StatusInternalServerError, `{"error":{"code":"INTERNAL_ERROR","message":"boom"}}`, ErrCodeInternalError, "boom"},
 		{"502_non_json", http.StatusBadGateway, `<html>Bad Gateway</html>`, "", "Bad Gateway"},
@@ -596,6 +692,32 @@ func TestClientPreflightRejectionMakesZeroRequests(t *testing.T) {
 	}
 	if _, err := c.PatchConfig(ctx, "demo", ConfigPatchRequest{}); err == nil {
 		t.Errorf("PatchConfig empty patch should fail")
+	}
+
+	// Tools endpoints preflight rejections
+	validHash := ComputeCodeHash("export function run() { return 1; }")
+	badRateHigh := 1.5
+	badRateNaN := math.NaN()
+	if _, err := c.ListToolCandidates(ctx, "BAD_DOMAIN", ListToolCandidatesOptions{}); err == nil {
+		t.Errorf("ListToolCandidates invalid domain should fail")
+	}
+	if _, err := c.ListToolCandidates(ctx, "demo", ListToolCandidatesOptions{MinSuccesses: 101}); err == nil {
+		t.Errorf("ListToolCandidates minSuccesses=101 should fail")
+	}
+	if _, err := c.ListToolCandidates(ctx, "demo", ListToolCandidatesOptions{MaxFailureRate: &badRateHigh}); err == nil {
+		t.Errorf("ListToolCandidates maxFailureRate=1.5 should fail")
+	}
+	if _, err := c.ListToolCandidates(ctx, "demo", ListToolCandidatesOptions{MaxFailureRate: &badRateNaN}); err == nil {
+		t.Errorf("ListToolCandidates maxFailureRate=NaN should fail")
+	}
+	if _, err := c.MarkToolGraduated(ctx, "BAD_DOMAIN", "csv-sum", MarkToolGraduatedRequest{ExpectedCodeHash: validHash}); err == nil {
+		t.Errorf("MarkToolGraduated invalid domain should fail")
+	}
+	if _, err := c.MarkToolGraduated(ctx, "demo", "registry", MarkToolGraduatedRequest{ExpectedCodeHash: validHash}); err == nil {
+		t.Errorf("MarkToolGraduated reserved toolName should fail")
+	}
+	if _, err := c.MarkToolGraduated(ctx, "demo", "csv-sum", MarkToolGraduatedRequest{ExpectedCodeHash: "not-a-hash"}); err == nil {
+		t.Errorf("MarkToolGraduated invalid codeHash should fail")
 	}
 
 	if hits != 0 {

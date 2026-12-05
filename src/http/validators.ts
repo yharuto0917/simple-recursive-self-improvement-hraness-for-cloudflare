@@ -1,5 +1,7 @@
-import type { EnqueueTaskInput } from "../agent";
+import type { EnqueueTaskInput, MarkToolGraduatedInput } from "../agent";
 import {
+  HARNESS_LIMITS,
+  isReservedCustomToolName,
   type RunConfigPatch,
   validateRuntimeConfigPatch,
   validateVirtualFilename,
@@ -9,21 +11,29 @@ import type { ApiErrorCode } from "./responses";
 export const HTTP_VALIDATION_LIMITS = Object.freeze({
   DOMAIN_REGEX: /^[a-z0-9][a-z0-9_-]{0,63}$/,
   RUN_ID_REGEX: /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  SHA256_HEX_REGEX: /^[0-9a-f]{64}$/,
   MAX_TASK_ID_CHARS: 128,
   MAX_PROMPT_CHARS: 32_000,
+  MAX_PR_URL_CHARS: 2_000,
   MAX_FILES_COUNT: 50,
   MAX_SINGLE_FILE_BYTES: 128 * 1024,
   MAX_TOTAL_FILES_BYTES: 384 * 1024,
 } as const);
 
 const UNSIGNED_INT_REGEX = /^\d+$/;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: Intentionally rejects ASCII control characters in taskId.
+const FINITE_DECIMAL_REGEX = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: Intentionally rejects ASCII control characters in taskId and prUrl.
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
 const ALLOWED_TASK_BODY_KEYS: ReadonlySet<string> = new Set([
   "taskId",
   "prompt",
   "files",
   "config",
+]);
+const ALLOWED_MARK_GRADUATED_BODY_KEYS: ReadonlySet<string> = new Set([
+  "expectedCodeHash",
+  "prUrl",
+  "removeFromCustomTools",
 ]);
 const TEXT_ENCODER = new TextEncoder();
 
@@ -68,6 +78,64 @@ export function validateRunIdParam(runId: string): ValidationResult<string> {
     };
   }
   return { ok: true, value: runId };
+}
+
+export function validateToolNameParam(toolName: string): ValidationResult<string> {
+  if (!HARNESS_LIMITS.CUSTOM_TOOL_KEY_REGEX.test(toolName)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: `Invalid toolName "${toolName}". Tool name must match ${HARNESS_LIMITS.CUSTOM_TOOL_KEY_REGEX.source}.`,
+    };
+  }
+  if (isReservedCustomToolName(toolName)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: `Tool name "${toolName}" is reserved and cannot be used as a custom tool.`,
+    };
+  }
+  return { ok: true, value: toolName };
+}
+
+export function parseNumberQueryParam(
+  searchParams: URLSearchParams,
+  name: string,
+  defaultValue: number,
+  min: number,
+  max: number,
+): ValidationResult<number> {
+  const values = searchParams.getAll(name);
+  if (values.length === 0) {
+    return { ok: true, value: defaultValue };
+  }
+  if (values.length > 1) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: `Query parameter "${name}" must not be specified multiple times.`,
+    };
+  }
+
+  const raw = values[0];
+  if (raw === undefined || !FINITE_DECIMAL_REGEX.test(raw)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: `Query parameter "${name}" must be a finite number between ${min} and ${max}.`,
+    };
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: `Query parameter "${name}" must be a finite number between ${min} and ${max}.`,
+    };
+  }
+
+  return { ok: true, value: parsed };
 }
 
 export function parseIntQueryParam(
@@ -300,4 +368,112 @@ export function validateConfigPatchBody(raw: unknown): ValidationResult<RunConfi
     };
   }
   return { ok: true, value: patchValidation.patch };
+}
+
+export function validateMarkToolGraduatedBody(
+  raw: unknown,
+): ValidationResult<Omit<MarkToolGraduatedInput, "toolName">> {
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "Request body must be a JSON object.",
+    };
+  }
+
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_MARK_GRADUATED_BODY_KEYS.has(key)) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: `Unknown field "${key}". Allowed fields are: expectedCodeHash, prUrl, removeFromCustomTools.`,
+      };
+    }
+  }
+
+  if (
+    typeof raw.expectedCodeHash !== "string" ||
+    !HTTP_VALIDATION_LIMITS.SHA256_HEX_REGEX.test(raw.expectedCodeHash)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "expectedCodeHash must be a 64-character lowercase hexadecimal SHA-256 digest.",
+    };
+  }
+
+  let prUrl: string | undefined;
+  if (Object.hasOwn(raw, "prUrl") && raw.prUrl !== undefined) {
+    if (typeof raw.prUrl !== "string") {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "prUrl must be a string when provided.",
+      };
+    }
+    if (CONTROL_CHAR_REGEX.test(raw.prUrl)) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "prUrl must not contain control characters.",
+      };
+    }
+    const trimmedUrl = raw.prUrl.trim();
+    if (trimmedUrl.length === 0 || trimmedUrl.length > HTTP_VALIDATION_LIMITS.MAX_PR_URL_CHARS) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: `prUrl must be between 1 and ${HTTP_VALIDATION_LIMITS.MAX_PR_URL_CHARS} characters.`,
+      };
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(trimmedUrl);
+    } catch {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "prUrl must be a valid http or https URL.",
+      };
+    }
+    if (
+      (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+      parsedUrl.hostname.length === 0
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "prUrl must use http or https scheme with a valid host.",
+      };
+    }
+    if (parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "prUrl must not contain embedded credentials.",
+      };
+    }
+    prUrl = trimmedUrl;
+  }
+
+  let removeFromCustomTools: boolean | undefined;
+  if (Object.hasOwn(raw, "removeFromCustomTools") && raw.removeFromCustomTools !== undefined) {
+    if (typeof raw.removeFromCustomTools !== "boolean") {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "removeFromCustomTools must be a boolean when provided.",
+      };
+    }
+    removeFromCustomTools = raw.removeFromCustomTools;
+  }
+
+  return {
+    ok: true,
+    value: {
+      expectedCodeHash: raw.expectedCodeHash,
+      ...(prUrl !== undefined ? { prUrl } : {}),
+      ...(removeFromCustomTools !== undefined ? { removeFromCustomTools } : {}),
+    },
+  };
 }

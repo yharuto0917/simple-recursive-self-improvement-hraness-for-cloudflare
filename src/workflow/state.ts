@@ -123,6 +123,8 @@ export function projectRolloutForWorkflowState(rollout: RolloutResult): RolloutR
     remainingTotalChars -= preview.length;
   }
 
+  // Intentionally omits `customToolInvocations` so Workflow step state stays well below
+  // Cloudflare Workflows' 1 MiB ceiling; `run_steps` retains the full RolloutResult.
   return {
     status: rollout.status,
     submitted: rollout.submitted,

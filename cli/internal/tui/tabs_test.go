@@ -901,6 +901,22 @@ func TestHarnessTabAllFourSubTabsAndPastVersionSnapshot(t *testing.T) {
 		}
 	}
 
+	// Subtab 5: Tools (empty state + / 32,000 chars gauge, wraps back to Diff)
+	tab.NextSubTab()
+	if tab.SubTab() != HarnessSubTools {
+		t.Fatalf("expected HarnessSubTools, got %v", tab.SubTab())
+	}
+	toolsEmptyOut := stripANSI(tab.RenderDetail())
+	for _, want := range []string{"[Tools]", "Custom Tools (0 / 8)", "32,000 chars", "No custom tools defined"} {
+		if !strings.Contains(toolsEmptyOut, want) {
+			t.Errorf("Harness Tools empty subtab missing %q:\n%s", want, toolsEmptyOut)
+		}
+	}
+	tab.NextSubTab()
+	if tab.SubTab() != HarnessSubDiff {
+		t.Fatalf("expected wrap back to HarnessSubDiff after Tools, got %v", tab.SubTab())
+	}
+
 	// Move to past version v1 (seed) and switch to System -> displays v1Tree snapshot
 	tab.MoveSelection(1)
 	tab.SetSubTab(HarnessSubSystem)
@@ -983,5 +999,119 @@ func TestLibraryTabListDetailAndRollbackAntiPattern(t *testing.T) {
 	})
 	if tab.viewport.YOffset() != 0 {
 		t.Fatalf("expected LibraryTab viewport YOffset reset to 0 on selected entry change, got %d", tab.viewport.YOffset())
+	}
+}
+
+func TestHarnessTabToolsSubTabCandidateStatsAndHistoricalGuard(t *testing.T) {
+	theme := render.DefaultTheme()
+
+	v2Code := "export function run(args) {\n  return { sum: Number(args.a) + Number(args.b) };\n}"
+	v1Code := "export function run(args) {\n  return { sum: 0 };\n}"
+	v2Hash := api.ComputeCodeHash(v2Code)
+
+	v2Tree := api.HarnessTree{
+		System: "Use csv_sum, helper_sandbox, and old_grad.",
+		Skills: map[string]api.HarnessSkill{},
+		Hooks:  []api.HarnessHook{},
+		CustomTools: map[string]api.HarnessCustomTool{
+			"csv_sum": {
+				Description: "Sum two numbers reliably",
+				ArgsSchema:  `{"a":"number","b":"number"}`,
+				Code:        v2Code,
+			},
+			"helper_sandbox": {
+				Description: "Unproven sandbox helper",
+				ArgsSchema:  `{}`,
+				Code:        "export function run() { return { ok: true }; }",
+			},
+			"old_grad": {
+				Description: "Already graduated tool",
+				ArgsSchema:  `{}`,
+				Code:        "export function run() { return { done: true }; }",
+				Graduated:   true,
+			},
+		},
+	}
+	v1Tree := api.HarnessTree{
+		System: "Use csv_sum.",
+		Skills: map[string]api.HarnessSkill{},
+		Hooks:  []api.HarnessHook{},
+		CustomTools: map[string]api.HarnessCustomTool{
+			"csv_sum": {
+				Description: "Older broken version",
+				ArgsSchema:  `{"a":"number"}`,
+				Code:        v1Code,
+			},
+		},
+	}
+
+	resp := api.HarnessResponse{
+		Domain:        "demo",
+		TotalVersions: 2,
+		Current:       api.CurrentHarnessInfo{Version: 2, Harness: v2Tree},
+		Versions: []api.HarnessVersionSummary{
+			{Version: 2, ParentVersion: intPtr(1), IsActive: true, CreatedAt: "2026-12-05T02:00:00Z", Harness: &v2Tree},
+			{Version: 1, IsActive: false, CreatedAt: "2026-12-05T01:00:00Z", Harness: &v1Tree},
+		},
+	}
+
+	tab := NewHarnessTab(theme)
+	tab.SetSize(40, 20, 110, 60)
+	tab.SetData(resp)
+	tab.SetSubTab(HarnessSubTools)
+	tab.SetToolCandidates(api.ToolCandidatesResponse{
+		Domain: "demo",
+		Candidates: []api.ToolCandidate{
+			{
+				Name:        "csv_sum",
+				Description: "Sum two numbers reliably",
+				ArgsSchema:  `{"a":"number","b":"number"}`,
+				Code:        v2Code,
+				CodeHash:    v2Hash,
+				Stats: api.ToolCandidateStats{
+					TotalCalls:    5,
+					SuccessCalls:  4,
+					FailureCalls:  1,
+					AvgDurationMs: 9.5,
+					HelpedRuns:    2,
+				},
+				Samples: []api.ToolInvocationSample{
+					{ArgsJSON: `{"a":1,"b":2}`, OutputJSON: `{"sum":3}`},
+				},
+			},
+		},
+	})
+
+	// Active v2 shows candidate badge + stats + graduate hint, sandbox badge, and graduated badge
+	v2Out := stripANSI(tab.RenderDetail())
+	for _, want := range []string{
+		"Custom Tools (3 / 8)",
+		"32,000 chars",
+		"## csv_sum",
+		"[GRADUATION CANDIDATE]",
+		"calls=5 (ok=4 fail=1 rate=80.0%)",
+		"avg=9.5ms",
+		"helped=2",
+		"samples=1",
+		"cf-rsi-harness tools graduate csv_sum",
+		"Number(args.a) + Number(args.b)",
+		"## helper_sandbox",
+		"[SANDBOX]",
+		"## old_grad",
+		"[GRADUATED]",
+	} {
+		if !strings.Contains(v2Out, want) {
+			t.Errorf("v2 Tools subtab missing %q:\n%s", want, v2Out)
+		}
+	}
+
+	// Historical v1 has different csv_sum codeHash -> must NOT display active candidate badge/stats!
+	tab.MoveSelection(1)
+	v1Out := stripANSI(tab.RenderDetail())
+	if !strings.Contains(v1Out, "Older broken version") || !strings.Contains(v1Out, "[SANDBOX]") {
+		t.Errorf("v1 Tools subtab missing historical code/sandbox badge:\n%s", v1Out)
+	}
+	if strings.Contains(v1Out, "[GRADUATION CANDIDATE]") || strings.Contains(v1Out, "calls=5") {
+		t.Errorf("historical v1 with different codeHash must NOT show active graduation stats:\n%s", v1Out)
 	}
 }

@@ -1,13 +1,18 @@
 import type { InputInlineStatus, RolloutArtifactMetadata, RolloutResult } from "./executor";
 import {
+  computeSha256Hex,
   type DeclarativeHook,
   HARNESS_LIMITS,
+  type HarnessCustomTool,
   type HarnessDiff,
   type HarnessSkill,
   type HarnessTree,
   type HarnessValidationIssue,
+  RESERVED_CUSTOM_TOOL_NAMES,
   VALID_TOOL_NAMES,
 } from "./harness";
+
+export { computeSha256Hex } from "./harness";
 
 export type LibraryConfidence = "high" | "medium" | "low";
 
@@ -79,17 +84,6 @@ export const PROMPT_LIMITS = Object.freeze({
 
 export const TRUNCATION_SUFFIX = "...[truncated]";
 export const TRAJECTORY_TRUNCATION_MARKER = "\n...[trajectory truncated]...\n";
-const TEXT_ENCODER = new TextEncoder();
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
 const UNTRUSTED_CLOSING_TAG_REGEX = /<\/untrusted_data\s*>/gi;
 const UNSAFE_KIND_CHAR_REGEX = /[^A-Za-z0-9._:-]/g;
 
@@ -114,6 +108,7 @@ export const STATIC_UNIFIED_SYSTEM_INSTRUCTION: string = [
   "- NEVER call any Improver structured-output tool (`submit_propose_output`, `submit_compose_output`, `submit_reflect_output`) while in Solver Mode.",
   "- Input file efficiency: Files marked `(inlined above)` or `(inlined below)` are already provided in full inside `<untrusted_data ...>...</untrusted_data>` blocks in earlier turns. Read them directly from context—do NOT call `read_input` or `list_inputs` on already-inlined files. Call `read_input` only for files marked `(omitted; use read_input)` (parallel calls allowed).",
   "- `load_skill`: Call `load_skill` by its exact name whenever a relevant skill is listed in `<harness_instructions>...</harness_instructions>` (may be called in parallel with other read-only calls).",
+  "- `run_custom_tool`: Call `run_custom_tool(name, argsJson?)` for any relevant static or domain sandbox custom tool listed in `<harness_instructions>...</harness_instructions>` (pass a JSON object string in `argsJson`, or omit for `{}`).",
   "- `write_artifact` and `submit_deliverable`: Write clean, complete deliverable artifacts with `write_artifact`. You are encouraged to batch multiple `write_artifact` calls in one turn and, when all required artifacts are written in that same turn, immediately follow them with `submit_deliverable` in the same turn. Tool calls run sequentially in order; if a preceding tool fails or a `beforeFinish` hook blocks submission, resolve every reported error and retry on the next turn.",
   "",
   "## 2. Improver Mode (when `<improver_context>...</improver_context>` is present)",
@@ -132,7 +127,7 @@ export const IMPROVER_SHARED_CONTEXT_ACK_TEXT =
   "Understood. I have reviewed the improver context and shared run observation, and am ready to call the designated structured output tool for the assigned role.";
 
 export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
-  "You are the Harness2 Meta-Improver operating across four specialized roles (INV, DOM, Compose, Reflect) to iteratively improve an agent harness composed of `system`, `skills`, and `hooks`.",
+  "You are the Harness2 Meta-Improver operating across four specialized roles (INV, DOM, Compose, Reflect) to iteratively improve an agent harness composed of `system`, `skills`, `hooks`, and `customTools`.",
   "Follow the active role instructions placed at the end of the user prompt and produce strictly valid structured output matching the configured output schema (calling the designated submission tool when instructed, or returning JSON otherwise).",
   "",
   "## 1. Evidence Boundary (Strict Security Policy)",
@@ -146,6 +141,7 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   "  - Tool call sequencing, argument validity, and recovery from tool errors",
   "  - Thoroughness of input inspection (using pre-inlined input files in the initial message, and calling `read_input` for any omitted large files before concluding)",
   "  - Skill discovery and activation (`load_skill` invocations when relevant skills exist)",
+  "  - Custom tool invocation accuracy and reliability (`run_custom_tool` calls for deterministic computation, parsing, formatting, or aggregation)",
   "  - Declarative hook triggers (`afterTool` error hints, `beforeFinish` blocks, and subsequent repair actions)",
   "  - Structural consistency, factual/computational accuracy, and completeness of written artifacts (`write_artifact`) relative to the task and any directly observed input files",
   "  - Deliverable submission completion (`submit_deliverable` acceptance and rollout termination status)",
@@ -155,7 +151,7 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   `- Valid tool names (exact closed set): ${VALID_TOOL_LIST_TEXT}.`,
   "- `system` prompt:",
   `  - Must be non-empty and at most ${HARNESS_LIMITS.MAX_SYSTEM_CHARS} characters (strongly recommend <= 3,000 characters).`,
-  "  - Keep `system` concise and high-level; place reusable domain knowledge/checklists in `skills` and enforceable guards/error hints in `hooks` instead of bloating `system`.",
+  "  - Keep `system` concise and high-level; place reusable domain knowledge/checklists in `skills`, enforceable guards/error hints in `hooks`, and reusable deterministic computation/parsing helpers in `customTools` instead of bloating `system`.",
   "- `skills` map:",
   `  - At most ${HARNESS_LIMITS.MAX_SKILLS} skills total.`,
   `  - Each skill key must match ${HARNESS_LIMITS.SKILL_KEY_REGEX.source}.`,
@@ -169,23 +165,32 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
   '  - Input pre-inlining note: small-to-medium input files are pre-inlined directly into the Solver\'s initial message. Do NOT unconditionally enforce `requireToolCalled: ["read_input"]` (or `list_inputs`) in a `beforeFinish` hook; `read_input` is only required when large input files were omitted from the initial message.',
   `  - \`afterTool\` hook: optional \`toolName\` (one of the valid tool names, or \`null\`/omitted for any tool), non-empty safe \`matchErrorRegex\` (<= ${HARNESS_LIMITS.MAX_HOOK_REGEX_CHARS} chars), and non-empty \`appendHint\` (<= ${HARNESS_LIMITS.MAX_HOOK_TEXT_CHARS} chars).`,
   "  - Safe regex rule: `matchErrorRegex` must compile and MUST NOT use nested quantifiers (e.g. `(a+)+`), quantified alternation groups (e.g. `(a|aa)+`), consecutive quantifiers, quantifier bounds > 20, backreferences (`\\1`, `\\k<name>`), or lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).",
+  "- `customTools` map (pure ESM JS executed in isolated sandbox via `run_custom_tool(name, argsJson)`):",
+  `  - At most ${HARNESS_LIMITS.MAX_CUSTOM_TOOLS} custom tools total.`,
+  `  - Each key must match ${HARNESS_LIMITS.CUSTOM_TOOL_KEY_REGEX.source} and MUST NOT collide with reserved names (${RESERVED_CUSTOM_TOOL_NAMES.join(", ")}).`,
+  `  - Each tool requires non-empty \`description\` (<= ${HARNESS_LIMITS.MAX_CUSTOM_TOOL_DESCRIPTION_CHARS} chars), non-empty \`argsSchema\` (<= ${HARNESS_LIMITS.MAX_CUSTOM_TOOL_ARGS_SCHEMA_CHARS} chars), and non-empty pure ESM JS \`code\` (<= ${HARNESS_LIMITS.MAX_CUSTOM_TOOL_CODE_CHARS} chars).`,
+  `  - Combined sum of \`description.length + argsSchema.length + code.length\` across all customTools must be <= ${HARNESS_LIMITS.MAX_CUSTOM_TOOLS_TOTAL_CHARS} characters.`,
+  "  - Mandatory export (`INVALID_CUSTOM_TOOL_CODE`): `code` MUST be syntactically valid ESM JS exporting `export function run(args, ctx)` or `export async function run(args, ctx)` (no `import`/`export default`/re-exports/classes/`with`/`debugger`/`import.meta`/tagged templates/labels) where `args` is a plain JSON object and `ctx.inputs` maps input filenames to strings; return JSON-serializable data.",
+  "  - Pure JS AST Allowlist (`UNSAFE_CUSTOM_TOOL_CODE`): Only standard built-in JS globals (`Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Math`, `Date`, `JSON`, `Map`, `Set`, `RegExp`, `Error`, `TypeError`, `RangeError`, `SyntaxError`, `Promise`, `Intl`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `encodeURIComponent`, `decodeURIComponent`, `encodeURI`, `decodeURI`, `structuredClone`, `undefined`, `NaN`, `Infinity`, `console`) are allowed. NEVER reference `globalThis`, `process`, `fetch`, `WebSocket`, `eval`, `Function`, `require`, `Reflect`, `Proxy`, `Buffer`, `arguments`, or external modules; NEVER access `.constructor`/`__proto__`/`prototype`, call computed methods (`obj[expr](...)`), bracket-index globals (`Object[x]`), or emit `@ts-ignore`/`@ts-nocheck`/`biome-ignore` comments.",
+  "  - Mandatory trigger rule (`UNTRIGGERED_CUSTOM_TOOL`): EVERY non-graduated custom tool key in the resulting harness MUST appear explicitly in `system` as a standalone identifier not immediately adjacent to `[a-z0-9_-]` (for example, listed under `## Available Custom Tools` with when to call `run_custom_tool`).",
   "- Generalization rule (anti-overfitting):",
   "  - Propose reusable, domain-general improvements that transfer across similar tasks.",
-  "  - NEVER hardcode task-specific identifiers (such as `taskId`), one-off input filenames, single-instance literal values, or canned single-task outputs into `system`, `skills`, or `hooks`.",
+  "  - NEVER hardcode task-specific identifiers (such as `taskId`), one-off input filenames, single-instance literal values, or canned single-task outputs into `system`, `skills`, `hooks`, or `customTools`.",
   "",
-  "## 4. Patch Conventions (`HarnessPatch` via `skillOps[]` / `hookOps[]`)",
+  "## 4. Patch Conventions (`HarnessPatch` via `skillOps[]` / `hookOps[]` / `customToolOps[]`)",
   "- `patch` uses explicit array operations instead of dynamic maps:",
   "  - `rationale`: concise explanation of why the patch addresses observed execution issues.",
   "  - `system`: full replacement string when modifying `system`, or `null` / omitted when leaving `system` unchanged.",
   '  - `skillOps`: array of `{ op: "upsert", name, description, body }` or `{ op: "delete", name }`. Use `[]` when no skills change.',
   '  - `hookOps`: array of `{ op: "upsert", id, event: "beforeFinish" | "afterTool", ... }` or `{ op: "delete", id }`. Use `[]` when no hooks change.',
+  '  - `customToolOps`: array of `{ op: "upsert", name, description, argsSchema, code }` or `{ op: "delete", name }`. Use `[]` when no custom tools change.',
   "- Patches are always applied relative to the Base Harness shown in Section 1.",
   "",
   "## 5. Role & Reflect / Library Conventions",
-  "- INV focuses on invariant workflow procedures and declarative `hooks` (`beforeFinish` / `afterTool`).",
+  "- INV focuses on invariant workflow procedures, declarative `hooks` (`beforeFinish` / `afterTool`), and reusable pure ESM JS `customTools` (`customToolOps`).",
   "- DOM focuses on reusable domain knowledge in `skills` and adding explicit skill triggers in `system`.",
   "- Compose compares Base, INV probe, and DOM probe behavior to choose `KEEP_BASE`, `ADOPT_INV`, `ADOPT_DOM`, or `SYNTHESIZE` (supplying `patch` relative to Base Harness only for `SYNTHESIZE`, otherwise `null`).",
-  '- Reflect compares Base vs Final rollouts, attributes every `changeId` from the candidate diff as `"helped" | "hurt" | "no_effect" | "confounded"`, sets `adoptCandidate`, and selects `libraryAction: "COMMIT" | "NO_ENTRY"`.',
+  '- Reflect compares Base vs Final rollouts, attributes every `changeId` from the candidate diff (`system`, `skill:<name>`, `hook:<id>`, `tool:<name>`) as `"helped" | "hurt" | "no_effect" | "confounded"`, sets `adoptCandidate`, and selects `libraryAction: "COMMIT" | "NO_ENTRY"`.',
   '- Prefer `libraryAction: "NO_ENTRY"` (with `libraryEntry: null`) whenever a takeaway duplicates an existing Domain Library entry, attributions are confounded or have no observable effect, or confidence is `"low"`.',
   '- Use `libraryAction: "COMMIT"` only for a novel, reusable lesson backed by clear `"helped"` or clear `"hurt"` (counter-example) evidence with `confidence: "high"` or `"medium"`.',
   "- Library entry character limits: `cue` non-empty <= 240 chars, `lesson` non-empty <= 500 chars, `evidence` non-empty <= 500 chars.",
@@ -197,16 +202,16 @@ export const SHARED_IMPROVER_SYSTEM_INSTRUCTION: string = [
 // DOM_ROLE_DIRECTIVE meaningfully longer than INV_ROLE_DIRECTIVE ensures
 // promptTokens_dom >= promptTokens_inv so propose-dom hits the sharedPrefix checkpoint.
 const INV_ROLE_DIRECTIVE: string = [
-  "## Role Directive: INV (Workflow Procedures & Declarative Hooks)",
+  "## Role Directive: INV (Workflow Procedures, Hooks & Custom Tools)",
   "Analyze Section 4 (Base Rollout Observation) together with Section 1 (Base Harness) and Section 2 (Domain Library).",
-  "- Focus on invariant workflow execution gaps and declarative `hooks` (`beforeFinish` / `afterTool`):",
-  "  - Add or refine `afterTool` hooks when tool calls failed with recurring error patterns that an actionable `appendHint` can help recover from.",
-  "  - Add or refine `beforeFinish` hooks when the agent submitted prematurely, skipped required tools, omitted expected artifacts, or produced incomplete JSON structure.",
-  "  - Modify `system` only for concise, reusable workflow clarifications (leave `system: null` when unchanged).",
-  "- Leave domain-specific reference guides to `skills` (DOM's scope); keep `skillOps: []` unless removing a demonstrably broken skill is strictly required.",
-  "- If the Base Rollout already executed cleanly with no clear procedural or guardrail gap, return a no-op patch (`system: null`, `skillOps: []`, `hookOps: []`).",
-  "- Never hardcode task-specific identifiers, one-off filenames, single-instance literal values, or canned task outputs.",
-  "- Produce structured output matching `{ hypothesis, patch: { rationale, system, skillOps, hookOps } }`.",
+  "- Focus on invariant workflow gaps, declarative `hooks`, and reusable pure ESM JS `customTools` (`customToolOps`):",
+  "  - Add or refine `afterTool` / `beforeFinish` hooks for recurring tool errors or premature/incomplete submissions.",
+  "  - For recurring calculation, structured parsing, format conversion, or aggregation failures, propose a pure ESM JS tool (`export function run(args, ctx)`) via `customToolOps` and reference its exact key in `system`.",
+  "  - Modify `system` only for concise workflow clarifications or custom tool triggers (`null` when unchanged).",
+  "- Keep `skillOps: []` unless deleting a broken skill (DOM owns skills).",
+  "- If Base Rollout executed cleanly with no gap, return a no-op patch (`system: null`, `skillOps: []`, `hookOps: []`, `customToolOps: []`).",
+  "- Never hardcode task-specific identifiers, filenames, literals, or canned outputs.",
+  "- Output `{ hypothesis, patch: { rationale, system, skillOps, hookOps, customToolOps } }`.",
 ].join("\n");
 
 const DOM_ROLE_DIRECTIVE: string = [
@@ -218,10 +223,10 @@ const DOM_ROLE_DIRECTIVE: string = [
   "  - Prefer refining an existing skill over creating overlapping duplicates so skills remain compact within harness limits.",
   "  - Whenever you add a new skill key, you MUST also update `system` (e.g. under `## Available Skills`) to reference that exact skill key as a standalone identifier so the agent knows when to call `load_skill` and validation passes without `UNTRIGGERED_SKILL`.",
   "  - Whenever you delete a skill, remove stale references to it from `system`.",
-  "- Keep `hookOps: []` (INV handles declarative hooks).",
-  "- If no reusable domain knowledge gap is observed, return a no-op patch (`system: null`, `skillOps: []`, `hookOps: []`).",
+  "- Keep `hookOps: []` and `customToolOps: []` (INV handles declarative hooks and custom tools).",
+  "- If no reusable domain knowledge gap is observed, return a no-op patch (`system: null`, `skillOps: []`, `hookOps: []`, `customToolOps: []`).",
   "- Never hardcode task-specific identifiers, one-off filenames, single-instance literal values, or canned task outputs.",
-  "- Produce structured output matching `{ hypothesis, patch: { rationale, system, skillOps, hookOps } }`.",
+  "- Produce structured output matching `{ hypothesis, patch: { rationale, system, skillOps, hookOps, customToolOps } }`.",
 ].join("\n");
 
 const COMPOSE_ROLE_DIRECTIVE: string = [
@@ -230,7 +235,7 @@ const COMPOSE_ROLE_DIRECTIVE: string = [
   '- Choose `"KEEP_BASE"` (with `patch: null`) when neither INV nor DOM clearly improved observed execution behavior over Base, or when changes regressed behavior.',
   '- Choose `"ADOPT_INV"` (with `patch: null`) when INV clearly improved behavior and DOM added no complementary improvement (or had no changes / regressed).',
   '- Choose `"ADOPT_DOM"` (with `patch: null`) when DOM clearly improved behavior and INV added no complementary improvement (or had no changes / regressed).',
-  '- Choose `"SYNTHESIZE"` when BOTH INV and DOM contributed distinct, complementary behavioral improvements that combine cleanly. Provide a complete valid `patch` applied relative to the Base Harness (Section 1), ensuring every skill key in the resulting harness is explicitly triggered in `system` and all harness limits hold.',
+  '- Choose `"SYNTHESIZE"` when BOTH INV and DOM contributed distinct, complementary behavioral improvements that combine cleanly. Provide a complete valid `patch` applied relative to the Base Harness (Section 1), ensuring every skill key and non-graduated custom tool key in the resulting harness is explicitly triggered in `system` and all harness limits hold.',
   "- Produce structured output matching `{ decision, reasoning, patch }`.",
 ].join("\n");
 
@@ -259,89 +264,6 @@ function sanitizeUntrustedClosingTag(content: string): string {
 function sanitizeUntrustedKind(kind: string): string {
   const sanitized = kind.replace(UNSAFE_KIND_CHAR_REGEX, "_").trim();
   return sanitized.length > 0 ? sanitized : "data";
-}
-
-function rotr32(value: number, bits: number): number {
-  return (value >>> bits) | (value << (32 - bits));
-}
-
-export function computeSha256Hex(text: string): string {
-  const bytes = TEXT_ENCODER.encode(text);
-  const byteLength = bytes.length;
-  const paddedLength = Math.ceil((byteLength + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLength);
-  padded.set(bytes);
-  padded[byteLength] = 0x80;
-
-  const view = new DataView(padded.buffer);
-  const highBits = Math.floor(byteLength / 0x20000000);
-  const lowBits = (byteLength << 3) >>> 0;
-  view.setUint32(paddedLength - 8, highBits, false);
-  view.setUint32(paddedLength - 4, lowBits, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Uint32Array(64);
-
-  for (let offset = 0; offset < paddedLength; offset += 64) {
-    for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false);
-    }
-    for (let i = 16; i < 64; i += 1) {
-      const w15 = w[i - 15] ?? 0;
-      const w2 = w[i - 2] ?? 0;
-      const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
-      const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
-      w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
-    }
-
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-
-    for (let i = 0; i < 64; i += 1) {
-      const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) >>> 0;
-      const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (s0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
-  }
-
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => word.toString(16).padStart(8, "0"))
-    .join("");
 }
 
 function isValidArtifactMetadata(
@@ -509,6 +431,29 @@ function formatHarnessSection(version: number, harness: HarnessTree): string {
       sanitizeUntrustedClosingTag(JSON.stringify(canonicalHooks, null, 2)),
       "~~~~",
     );
+  }
+
+  const customTools = harness.customTools ?? {};
+  const customToolKeys = Object.keys(customTools).sort(compareStrings);
+  lines.push("", `### Custom Tools (${customToolKeys.length})`);
+  if (customToolKeys.length === 0) {
+    lines.push("(none)");
+  } else {
+    for (const key of customToolKeys) {
+      const tool: HarnessCustomTool | undefined = getOwnValue(customTools, key);
+      if (tool === undefined) {
+        continue;
+      }
+      lines.push(
+        `#### Custom Tool: ${key}${tool.graduated === true ? " [graduated]" : ""}`,
+        `- description (${tool.description.length} chars): ${sanitizeUntrustedClosingTag(tool.description)}`,
+        `- argsSchema (${tool.argsSchema.length} chars): ${sanitizeUntrustedClosingTag(tool.argsSchema)}`,
+        `- code (${tool.code.length} chars):`,
+        "~~~~js",
+        sanitizeUntrustedClosingTag(tool.code),
+        "~~~~",
+      );
+    }
   }
 
   return lines.join("\n");
@@ -866,6 +811,7 @@ function formatProbeBranch(
 ): string {
   const prefix = label.toLowerCase();
   const skillsCount = Object.keys(harness.skills).length;
+  const customToolsCount = Object.keys(harness.customTools ?? {}).length;
   const rolloutSection = diff.hasChanges
     ? formatRolloutObservation(
         rollout,
@@ -887,7 +833,7 @@ function formatProbeBranch(
     `### ${label} Proposal & Probe Rollout`,
     `- fallbackUsed: ${String(fallbackUsed)}`,
     `- hasChanges: ${String(diff.hasChanges)}`,
-    `- proposedHarnessSize: system=${harness.system.length} chars, skills=${skillsCount}, hooks=${harness.hooks.length}`,
+    `- proposedHarnessSize: system=${harness.system.length} chars, skills=${skillsCount}, hooks=${harness.hooks.length}, customTools=${customToolsCount}`,
     "- changeIds:",
     formatChangeIdList(diff),
     "",
@@ -1007,13 +953,14 @@ export function formatProbeComparison(input: ProbeComparisonInput): string {
 
 export function formatCandidateAndFinalRollout(input: ReflectSuffixInput): string {
   const skillsCount = Object.keys(input.candidateHarness.skills).length;
+  const customToolsCount = Object.keys(input.candidateHarness.customTools ?? {}).length;
   return [
     "## Candidate Decision & Final Rollout Observation",
     "",
     "### Compose Decision",
     `- decision: ${input.composeDecision}`,
     `- hasChanges: ${String(input.candidateDiff.hasChanges)}`,
-    `- candidateHarnessSize: system=${input.candidateHarness.system.length} chars, skills=${skillsCount}, hooks=${input.candidateHarness.hooks.length}`,
+    `- candidateHarnessSize: system=${input.candidateHarness.system.length} chars, skills=${skillsCount}, hooks=${input.candidateHarness.hooks.length}, customTools=${customToolsCount}`,
     "",
     "#### Compose Reasoning",
     wrapUntrustedData(

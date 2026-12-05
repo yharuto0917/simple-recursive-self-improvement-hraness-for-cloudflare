@@ -1,7 +1,17 @@
-import type { RunConfig, RunConfigOverrides, RunConfigPatch } from "../harness";
+import {
+  computeSha256Hex,
+  diffHarnesses,
+  type HarnessCustomTool,
+  type HarnessTree,
+  type RunConfig,
+  type RunConfigOverrides,
+  type RunConfigPatch,
+  validateHarness,
+} from "../harness";
 import type { LibraryEntry } from "../improver";
 import { mergeDomainConfigOverrides, resolveEffectiveConfig, toRunConfigOverrides } from "./config";
 import {
+  extractCustomToolInvocationsFromDeliverableStep,
   parseHarnessChanges,
   parseHarnessTree,
   parseRunInput,
@@ -22,15 +32,24 @@ import {
   type CommitRunAck,
   type CommitRunResultPayload,
   type CommitRunRow,
+  type CompletedRunReflectionRow,
   type CountRow,
   type CurrentHarnessInfo,
+  type CustomToolCandidate,
+  type CustomToolInvocationAggRow,
+  type CustomToolInvocationSample,
+  type CustomToolInvocationSampleRow,
+  type CustomToolStatsRow,
   type DispatchFailureOutcome,
   type DomainConfigRow,
   type GetHarnessResponse,
+  type GetToolCandidatesResponse,
   type HarnessVersionRow,
   type HarnessVersionSummary,
   type InsertedQueuedRun,
   type LibraryEntryRow,
+  type MarkToolGraduatedInput,
+  type MarkToolGraduatedResult,
   type ReconcileSnapshot,
   type RunContextRow,
   type RunDetailResponse,
@@ -649,6 +668,102 @@ export function commitRunResultAtomic(
     WHERE run_id = ${runId} AND status = 'running'
   `;
 
+  const customToolInvocations =
+    payload.customToolInvocations !== undefined
+      ? payload.customToolInvocations
+      : extractCustomToolInvocationsFromDeliverableStep(deliverableStepRow.payload_json, runId);
+
+  if (customToolInvocations.length > 0) {
+    const touchedToolHashes = new Map<
+      string,
+      { readonly toolName: string; readonly codeHash: string }
+    >();
+
+    for (const invocation of customToolInvocations) {
+      const okInt = invocation.ok ? 1 : 0;
+      const failInt = invocation.ok ? 0 : 1;
+      const outputJson = invocation.outputJson ?? null;
+      const errorText = invocation.error ?? null;
+      const durationMs = Math.max(0, Math.round(invocation.durationMs));
+
+      sql`
+        INSERT INTO custom_tool_invocations (
+          run_id,
+          tool_name,
+          code_hash,
+          args_json,
+          ok,
+          output_json,
+          error,
+          duration_ms,
+          created_at
+        ) VALUES (
+          ${runId},
+          ${invocation.toolName},
+          ${invocation.codeHash},
+          ${invocation.argsJson},
+          ${okInt},
+          ${outputJson},
+          ${errorText},
+          ${durationMs},
+          ${nowIso}
+        )
+      `;
+
+      sql`
+        INSERT INTO custom_tool_stats (
+          tool_name,
+          code_hash,
+          total_calls,
+          success_calls,
+          failure_calls,
+          total_duration_ms,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${invocation.toolName},
+          ${invocation.codeHash},
+          1,
+          ${okInt},
+          ${failInt},
+          ${durationMs},
+          ${nowIso},
+          ${nowIso}
+        )
+        ON CONFLICT(tool_name, code_hash) DO UPDATE SET
+          total_calls = custom_tool_stats.total_calls + 1,
+          success_calls = custom_tool_stats.success_calls + excluded.success_calls,
+          failure_calls = custom_tool_stats.failure_calls + excluded.failure_calls,
+          total_duration_ms = custom_tool_stats.total_duration_ms + excluded.total_duration_ms,
+          updated_at = excluded.updated_at
+      `;
+
+      touchedToolHashes.set(`${invocation.toolName}\0${invocation.codeHash}`, {
+        toolName: invocation.toolName,
+        codeHash: invocation.codeHash,
+      });
+    }
+
+    for (const { toolName, codeHash } of touchedToolHashes.values()) {
+      sql`
+        DELETE FROM custom_tool_invocations
+        WHERE tool_name = ${toolName}
+          AND code_hash = ${codeHash}
+          AND id NOT IN (
+            SELECT id
+            FROM custom_tool_invocations
+            WHERE tool_name = ${toolName} AND code_hash = ${codeHash}
+            ORDER BY id DESC
+            LIMIT ${AGENT_CONSTANTS.MAX_INVOCATIONS_PER_TOOL_HASH}
+          )
+      `;
+    }
+  }
+
+  if (adopted === 1 && payload.candidateHarness !== null) {
+    pruneStaleCustomToolHistory(sql, payload.candidateHarness);
+  }
+
   return {
     committed: true,
     alreadyCompleted: false,
@@ -863,4 +978,698 @@ export function snapshotReconcileTarget(
     SELECT run_id FROM runs WHERE status = 'queued' LIMIT 1
   `;
   return anyQueued.length > 0 ? { kind: "pump_queued" } : { kind: "noop" };
+}
+
+const HARNESS_HISTORY_BATCH_SIZE = 20;
+
+const SENSITIVE_SAMPLE_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /AIza[0-9A-Za-z_-]{35}/,
+  /(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/,
+  /(?:^|[^A-Za-z0-9_])ghp_[A-Za-z0-9]{30,}/,
+  /(?:^|[^A-Za-z0-9_])github_pat_[A-Za-z0-9_]*/,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/i,
+];
+
+function containsSensitiveSampleSecret(text: string): boolean {
+  for (const pattern of SENSITIVE_SAMPLE_PATTERNS) {
+    if (pattern.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidJsonString(raw: string): boolean {
+  try {
+    JSON.parse(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function setOwnProperty<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function pruneStaleCustomToolHistory(sql: SqlQueryFn, activeHarness: HarnessTree): void {
+  const activeTools = activeHarness.customTools ?? {};
+  const activePairs = new Set<string>();
+  for (const toolName of Object.keys(activeTools)) {
+    const tool = Object.hasOwn(activeTools, toolName) ? activeTools[toolName] : undefined;
+    if (tool === undefined) {
+      continue;
+    }
+    activePairs.add(`${toolName}\0${computeSha256Hex(tool.code)}`);
+  }
+
+  if (activePairs.size === 0) {
+    sql`DELETE FROM custom_tool_invocations`;
+    sql`DELETE FROM custom_tool_stats`;
+    return;
+  }
+
+  const invocationPairs = sql<{ readonly tool_name: string; readonly code_hash: string }>`
+    SELECT DISTINCT tool_name, code_hash FROM custom_tool_invocations
+  `;
+  for (const pair of invocationPairs) {
+    if (!activePairs.has(`${pair.tool_name}\0${pair.code_hash}`)) {
+      sql`
+        DELETE FROM custom_tool_invocations
+        WHERE tool_name = ${pair.tool_name} AND code_hash = ${pair.code_hash}
+      `;
+    }
+  }
+
+  const statPairs = sql<{ readonly tool_name: string; readonly code_hash: string }>`
+    SELECT tool_name, code_hash FROM custom_tool_stats
+  `;
+  for (const pair of statPairs) {
+    if (!activePairs.has(`${pair.tool_name}\0${pair.code_hash}`)) {
+      sql`
+        DELETE FROM custom_tool_stats
+        WHERE tool_name = ${pair.tool_name} AND code_hash = ${pair.code_hash}
+      `;
+    }
+  }
+}
+
+interface StatQualifiedTool {
+  readonly toolName: string;
+  readonly tool: HarnessCustomTool;
+  readonly codeHash: string;
+  readonly totalCalls: number;
+  readonly successCalls: number;
+  readonly failureCalls: number;
+  readonly avgDurationMs: number;
+}
+
+interface ToolIntroductionMeta {
+  readonly version: number;
+  readonly sourceRunId: string | null;
+  readonly createdAt: string;
+}
+
+type RunInputsCacheEntry =
+  | { readonly kind: "ok"; readonly inputs: Readonly<Record<string, string>> | undefined }
+  | { readonly kind: "sensitive" };
+
+export function listToolCandidates(
+  sql: SqlQueryFn,
+  domain: string,
+  options: { readonly minSuccesses: number; readonly maxFailureRate: number },
+  staticToolNames: ReadonlySet<string>,
+): GetToolCandidatesResponse {
+  const activeRows = sql<HarnessVersionRow>`
+    SELECT
+      version,
+      parent_version,
+      source_run_id,
+      is_active,
+      harness_json,
+      edits_md,
+      edits_json,
+      created_at
+    FROM harness_versions
+    WHERE is_active = 1
+    LIMIT 1
+  `;
+  const activeRow = activeRows[0];
+  if (activeRow === undefined || activeRow.harness_json === undefined) {
+    throw new Error(`No active harness version found for domain "${domain}".`);
+  }
+
+  const activeHarness = parseHarnessTree(activeRow.harness_json, activeRow.version);
+  const activeCustomTools = activeHarness.customTools ?? {};
+  const eligibleToolNames = Object.keys(activeCustomTools)
+    .filter((name) => {
+      if (staticToolNames.has(name)) {
+        return false;
+      }
+      const tool = Object.hasOwn(activeCustomTools, name) ? activeCustomTools[name] : undefined;
+      return tool !== undefined && tool.graduated !== true;
+    })
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (eligibleToolNames.length === 0) {
+    return { domain, candidates: [] };
+  }
+
+  // Filter by lifetime stats first so we skip harness_versions & runs scans when no tool qualifies.
+  const statQualifiedTools: StatQualifiedTool[] = [];
+  for (const toolName of eligibleToolNames) {
+    const tool = activeCustomTools[toolName];
+    if (tool === undefined) {
+      continue;
+    }
+
+    const codeHash = computeSha256Hex(tool.code);
+
+    const statsRows = sql<CustomToolStatsRow>`
+      SELECT total_calls, success_calls, failure_calls, total_duration_ms
+      FROM custom_tool_stats
+      WHERE tool_name = ${toolName} AND code_hash = ${codeHash}
+      LIMIT 1
+    `;
+    const statsRow = statsRows[0];
+
+    let totalCalls: number;
+    let successCalls: number;
+    let failureCalls: number;
+    let avgDurationMs: number;
+
+    if (statsRow !== undefined) {
+      totalCalls = Number(statsRow.total_calls);
+      successCalls = Number(statsRow.success_calls);
+      failureCalls = Number(statsRow.failure_calls);
+      avgDurationMs =
+        totalCalls > 0
+          ? Math.round((Number(statsRow.total_duration_ms) / totalCalls) * 100) / 100
+          : 0;
+    } else {
+      const aggRows = sql<CustomToolInvocationAggRow>`
+        SELECT
+          COUNT(*) AS total_calls,
+          COALESCE(SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END), 0) AS success_calls,
+          COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failure_calls,
+          AVG(duration_ms) AS avg_duration_ms
+        FROM custom_tool_invocations
+        WHERE tool_name = ${toolName} AND code_hash = ${codeHash}
+      `;
+      const agg = aggRows[0];
+      totalCalls = Number(agg?.total_calls ?? 0);
+      successCalls = Number(agg?.success_calls ?? 0);
+      failureCalls = Number(agg?.failure_calls ?? 0);
+      avgDurationMs =
+        totalCalls > 0 ? Math.round(Number(agg?.avg_duration_ms ?? 0) * 100) / 100 : 0;
+    }
+
+    if (successCalls < options.minSuccesses) {
+      continue;
+    }
+
+    const failureRate = totalCalls > 0 ? failureCalls / totalCalls : 1;
+    if (failureRate > options.maxFailureRate) {
+      continue;
+    }
+
+    statQualifiedTools.push({
+      toolName,
+      tool,
+      codeHash,
+      totalCalls,
+      successCalls,
+      failureCalls,
+      avgDurationMs,
+    });
+  }
+
+  if (statQualifiedTools.length === 0) {
+    return { domain, candidates: [] };
+  }
+
+  // Incrementally walk harness_versions backwards and stop as soon as every tool's intro version is found.
+  const introducedByTool = new Map<string, ToolIntroductionMeta>();
+  const codeHashByTool = new Map<string, string>();
+  const unresolvedTools = new Set<string>();
+  for (const item of statQualifiedTools) {
+    introducedByTool.set(item.toolName, {
+      version: activeRow.version,
+      sourceRunId: activeRow.source_run_id,
+      createdAt: activeRow.created_at,
+    });
+    codeHashByTool.set(item.toolName, item.codeHash);
+    unresolvedTools.add(item.toolName);
+  }
+
+  let cursorVersion = activeRow.version;
+  while (unresolvedTools.size > 0) {
+    const batchRows = sql<{
+      readonly version: number;
+      readonly source_run_id: string | null;
+      readonly harness_json: string;
+      readonly created_at: string;
+    }>`
+      SELECT version, source_run_id, harness_json, created_at
+      FROM harness_versions
+      WHERE version < ${cursorVersion}
+      ORDER BY version DESC
+      LIMIT ${HARNESS_HISTORY_BATCH_SIZE}
+    `;
+    if (batchRows.length === 0) {
+      break;
+    }
+
+    for (const row of batchRows) {
+      cursorVersion = row.version;
+      const parsed = parseHarnessTree(row.harness_json, row.version);
+      const rowTools = parsed.customTools ?? {};
+      for (const toolName of [...unresolvedTools]) {
+        const expectedHash = codeHashByTool.get(toolName);
+        const rowTool = Object.hasOwn(rowTools, toolName) ? rowTools[toolName] : undefined;
+        if (rowTool !== undefined && computeSha256Hex(rowTool.code) === expectedHash) {
+          introducedByTool.set(toolName, {
+            version: row.version,
+            sourceRunId: row.source_run_id,
+            createdAt: row.created_at,
+          });
+        } else {
+          unresolvedTools.delete(toolName);
+        }
+      }
+      if (unresolvedTools.size === 0) {
+        break;
+      }
+    }
+  }
+
+  const introSeqByTool = new Map<string, number | null>();
+  const introCreatedAtByTool = new Map<string, string>();
+  let minIntroducedRunSeq: number | null = null;
+  let minIntroducedCreatedAt: string | null = null;
+  let allHaveRunSeq = true;
+
+  for (const item of statQualifiedTools) {
+    const intro = introducedByTool.get(item.toolName);
+    let introducedRunSeq: number | null = null;
+    if (intro?.sourceRunId !== null && intro?.sourceRunId !== undefined) {
+      const runSeqRows = sql<{ readonly seq: number }>`
+        SELECT seq FROM runs WHERE run_id = ${intro.sourceRunId} LIMIT 1
+      `;
+      if (runSeqRows[0] !== undefined) {
+        introducedRunSeq = Number(runSeqRows[0].seq);
+      }
+    }
+    const introducedCreatedAt = intro?.createdAt ?? activeRow.created_at;
+    introSeqByTool.set(item.toolName, introducedRunSeq);
+    introCreatedAtByTool.set(item.toolName, introducedCreatedAt);
+
+    if (introducedRunSeq !== null) {
+      minIntroducedRunSeq =
+        minIntroducedRunSeq === null
+          ? introducedRunSeq
+          : Math.min(minIntroducedRunSeq, introducedRunSeq);
+    } else {
+      allHaveRunSeq = false;
+      if (minIntroducedCreatedAt === null) {
+        minIntroducedCreatedAt = introducedCreatedAt;
+      } else if (introducedCreatedAt < minIntroducedCreatedAt) {
+        minIntroducedCreatedAt = introducedCreatedAt;
+      }
+    }
+  }
+
+  let completedReflectionRows: readonly CompletedRunReflectionRow[];
+  if (allHaveRunSeq && minIntroducedRunSeq !== null) {
+    completedReflectionRows = sql<CompletedRunReflectionRow>`
+      SELECT seq, run_id, reflection_json, created_at
+      FROM runs
+      WHERE status = 'completed'
+        AND reflection_json IS NOT NULL
+        AND reflection_json LIKE '%tool:%'
+        AND seq >= ${minIntroducedRunSeq}
+      ORDER BY seq ASC
+    `;
+  } else if (minIntroducedRunSeq !== null && minIntroducedCreatedAt !== null) {
+    completedReflectionRows = sql<CompletedRunReflectionRow>`
+      SELECT seq, run_id, reflection_json, created_at
+      FROM runs
+      WHERE status = 'completed'
+        AND reflection_json IS NOT NULL
+        AND reflection_json LIKE '%tool:%'
+        AND (seq >= ${minIntroducedRunSeq} OR created_at >= ${minIntroducedCreatedAt})
+      ORDER BY seq ASC
+    `;
+  } else if (minIntroducedCreatedAt !== null) {
+    completedReflectionRows = sql<CompletedRunReflectionRow>`
+      SELECT seq, run_id, reflection_json, created_at
+      FROM runs
+      WHERE status = 'completed'
+        AND reflection_json IS NOT NULL
+        AND reflection_json LIKE '%tool:%'
+        AND created_at >= ${minIntroducedCreatedAt}
+      ORDER BY seq ASC
+    `;
+  } else {
+    completedReflectionRows = sql<CompletedRunReflectionRow>`
+      SELECT seq, run_id, reflection_json, created_at
+      FROM runs
+      WHERE status = 'completed'
+        AND reflection_json IS NOT NULL
+        AND reflection_json LIKE '%tool:%'
+      ORDER BY seq ASC
+    `;
+  }
+
+  const parsedReflections: Array<{
+    readonly seq: number;
+    readonly runId: string;
+    readonly createdAt: string;
+    readonly reflection: ReturnType<typeof parseStoredReflection>;
+  }> = [];
+  for (const row of completedReflectionRows) {
+    try {
+      const reflection = parseStoredReflection(row.reflection_json, row.run_id);
+      if (reflection !== null) {
+        parsedReflections.push({
+          seq: row.seq,
+          runId: row.run_id,
+          createdAt: row.created_at,
+          reflection,
+        });
+      }
+    } catch {
+      // Skip individual corrupted reflection_json rows rather than failing the whole candidates query.
+    }
+  }
+
+  const runInputsCache = new Map<string, RunInputsCacheEntry>();
+  const readRunSampleInputs = (runId: string): RunInputsCacheEntry => {
+    const cached = runInputsCache.get(runId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const runInputRows = sql<{ readonly input_json: string }>`
+      SELECT input_json
+      FROM runs
+      WHERE run_id = ${runId}
+      LIMIT 1
+    `;
+    const inputJson = runInputRows[0]?.input_json;
+    if (inputJson === undefined) {
+      const entry: RunInputsCacheEntry = { kind: "ok", inputs: undefined };
+      runInputsCache.set(runId, entry);
+      return entry;
+    }
+
+    let parsedFiles: Readonly<Record<string, string>>;
+    try {
+      parsedFiles = parseRunInput(inputJson, runId).files;
+    } catch {
+      const entry: RunInputsCacheEntry = { kind: "ok", inputs: undefined };
+      runInputsCache.set(runId, entry);
+      return entry;
+    }
+
+    const keys = Object.keys(parsedFiles);
+    if (keys.length === 0) {
+      const entry: RunInputsCacheEntry = { kind: "ok", inputs: undefined };
+      runInputsCache.set(runId, entry);
+      return entry;
+    }
+
+    const serializedInputs = JSON.stringify(parsedFiles);
+    if (containsSensitiveSampleSecret(serializedInputs)) {
+      const entry: RunInputsCacheEntry = { kind: "sensitive" };
+      runInputsCache.set(runId, entry);
+      return entry;
+    }
+
+    if (serializedInputs.length > AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLE_INPUTS_CHARS) {
+      const entry: RunInputsCacheEntry = { kind: "ok", inputs: undefined };
+      runInputsCache.set(runId, entry);
+      return entry;
+    }
+
+    const entry: RunInputsCacheEntry = { kind: "ok", inputs: parsedFiles };
+    runInputsCache.set(runId, entry);
+    return entry;
+  };
+
+  const candidates: CustomToolCandidate[] = [];
+
+  for (const item of statQualifiedTools) {
+    const { toolName, tool, codeHash, totalCalls, successCalls, failureCalls, avgDurationMs } =
+      item;
+    const introducedRunSeq = introSeqByTool.get(toolName) ?? null;
+    const introducedCreatedAt = introCreatedAtByTool.get(toolName) ?? activeRow.created_at;
+
+    const toolChangeId = `tool:${toolName}`;
+    let helpedRuns = 0;
+    let hurtAfterIntro = false;
+
+    for (const entry of parsedReflections) {
+      const reflection = entry.reflection;
+      if (reflection === null || !Array.isArray(reflection.attributions)) {
+        continue;
+      }
+      const isAtOrAfterIntro =
+        introducedRunSeq !== null
+          ? entry.seq >= introducedRunSeq
+          : entry.createdAt >= introducedCreatedAt;
+      if (!isAtOrAfterIntro) {
+        continue;
+      }
+
+      let runHelped = false;
+      for (const attr of reflection.attributions) {
+        if (attr.changeId !== toolChangeId) {
+          continue;
+        }
+        if (attr.verdict === "hurt") {
+          hurtAfterIntro = true;
+          break;
+        }
+        if (attr.verdict === "helped") {
+          runHelped = true;
+        }
+      }
+      if (hurtAfterIntro) {
+        break;
+      }
+      if (runHelped) {
+        helpedRuns += 1;
+      }
+    }
+
+    if (hurtAfterIntro || helpedRuns < 1) {
+      continue;
+    }
+
+    const sampleRows = sql<CustomToolInvocationSampleRow>`
+      SELECT run_id, args_json, output_json, created_at
+      FROM custom_tool_invocations
+      WHERE tool_name = ${toolName}
+        AND code_hash = ${codeHash}
+        AND ok = 1
+        AND output_json IS NOT NULL
+        AND LENGTH(args_json) <= ${AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLE_JSON_CHARS}
+        AND LENGTH(output_json) <= ${AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLE_JSON_CHARS}
+      ORDER BY id DESC
+      LIMIT ${AGENT_CONSTANTS.MAX_INVOCATIONS_PER_TOOL_HASH}
+    `;
+
+    const samples: CustomToolInvocationSample[] = [];
+    for (const row of sampleRows) {
+      if (samples.length >= AGENT_CONSTANTS.MAX_CANDIDATE_SAMPLES) {
+        break;
+      }
+      if (row.output_json === null) {
+        continue;
+      }
+      if (!isValidJsonString(row.args_json) || !isValidJsonString(row.output_json)) {
+        continue;
+      }
+      if (
+        containsSensitiveSampleSecret(row.args_json) ||
+        containsSensitiveSampleSecret(row.output_json)
+      ) {
+        continue;
+      }
+      const sampleInputsEntry = readRunSampleInputs(row.run_id);
+      if (sampleInputsEntry.kind === "sensitive") {
+        continue;
+      }
+      samples.push({
+        argsJson: row.args_json,
+        outputJson: row.output_json,
+        runId: row.run_id,
+        createdAt: row.created_at,
+        ...(sampleInputsEntry.inputs !== undefined ? { inputs: sampleInputsEntry.inputs } : {}),
+      });
+    }
+
+    candidates.push({
+      name: toolName,
+      description: tool.description,
+      argsSchema: tool.argsSchema,
+      code: tool.code,
+      codeHash,
+      stats: {
+        totalCalls,
+        successCalls,
+        failureCalls,
+        avgDurationMs,
+        helpedRuns,
+      },
+      samples,
+    });
+  }
+
+  return {
+    domain,
+    candidates,
+  };
+}
+
+export function markToolGraduatedAtomic(
+  sql: SqlQueryFn,
+  domain: string,
+  input: MarkToolGraduatedInput,
+  nowIso: string,
+): MarkToolGraduatedResult {
+  const runningRows = sql<{ readonly run_id: string }>`
+    SELECT run_id FROM runs WHERE status = 'running' LIMIT 1
+  `;
+  const runningRow = runningRows[0];
+  if (runningRow !== undefined) {
+    return {
+      ok: false,
+      reason: "run_in_progress",
+      message: `Cannot mark tool "${input.toolName}" as graduated while run "${runningRow.run_id}" is running.`,
+    };
+  }
+
+  const activeRows = sql<HarnessVersionRow>`
+    SELECT
+      version,
+      parent_version,
+      source_run_id,
+      is_active,
+      harness_json,
+      edits_md,
+      edits_json,
+      created_at
+    FROM harness_versions
+    WHERE is_active = 1
+    LIMIT 1
+  `;
+  const activeRow = activeRows[0];
+  if (activeRow === undefined || activeRow.harness_json === undefined) {
+    throw new Error(`No active harness version found for domain "${domain}".`);
+  }
+
+  const activeHarness = parseHarnessTree(activeRow.harness_json, activeRow.version);
+  const activeCustomTools = activeHarness.customTools ?? {};
+  const existingTool = Object.hasOwn(activeCustomTools, input.toolName)
+    ? activeCustomTools[input.toolName]
+    : undefined;
+  if (existingTool === undefined) {
+    return {
+      ok: false,
+      reason: "tool_not_found",
+      message: `Custom tool "${input.toolName}" was not found in active harness v${activeRow.version}.`,
+    };
+  }
+
+  const actualCodeHash = computeSha256Hex(existingTool.code);
+  if (actualCodeHash !== input.expectedCodeHash) {
+    return {
+      ok: false,
+      reason: "code_hash_mismatch",
+      message: `Custom tool "${input.toolName}" codeHash mismatch: expected "${input.expectedCodeHash}", actual "${actualCodeHash}".`,
+    };
+  }
+
+  const removeTool = input.removeFromCustomTools !== false;
+  if (!removeTool && existingTool.graduated === true) {
+    return {
+      ok: false,
+      reason: "already_graduated",
+      message: `Custom tool "${input.toolName}" is already marked as graduated in active harness v${activeRow.version}.`,
+    };
+  }
+
+  const nextCustomTools: Record<string, HarnessCustomTool> = {};
+  for (const key of Object.keys(activeCustomTools)) {
+    const tool = Object.hasOwn(activeCustomTools, key) ? activeCustomTools[key] : undefined;
+    if (tool === undefined) {
+      continue;
+    }
+    if (key === input.toolName) {
+      if (!removeTool) {
+        setOwnProperty(nextCustomTools, key, {
+          description: tool.description,
+          argsSchema: tool.argsSchema,
+          code: tool.code,
+          graduated: true,
+        });
+      }
+      continue;
+    }
+    setOwnProperty(nextCustomTools, key, tool);
+  }
+
+  const nextHarness: HarnessTree = {
+    system: activeHarness.system,
+    skills: activeHarness.skills,
+    hooks: activeHarness.hooks,
+    customTools: nextCustomTools,
+  };
+
+  const validation = validateHarness(nextHarness);
+  if (!validation.ok) {
+    throw new Error(
+      `Graduating tool "${input.toolName}" produced an invalid harness: ${validation.issues.map((i) => i.message).join("; ")}`,
+    );
+  }
+
+  const diff = diffHarnesses(activeHarness, nextHarness);
+  const prNote = input.prUrl !== undefined ? `Graduation PR: ${input.prUrl}` : "";
+  const editsMd =
+    prNote.length > 0
+      ? diff.editsMd.length > 0
+        ? `${diff.editsMd}\n\n${prNote}`
+        : prNote
+      : diff.editsMd;
+
+  const previousVersion = activeRow.version;
+  const newVersion = previousVersion + 1;
+  const nextHarnessJson = JSON.stringify(nextHarness);
+  const editsJson = JSON.stringify(diff.changes);
+
+  sql`
+    UPDATE harness_versions
+    SET is_active = 0
+    WHERE is_active = 1
+  `;
+
+  sql`
+    INSERT INTO harness_versions (
+      version,
+      parent_version,
+      source_run_id,
+      is_active,
+      harness_json,
+      edits_md,
+      edits_json,
+      created_at
+    ) VALUES (
+      ${newVersion},
+      ${previousVersion},
+      NULL,
+      1,
+      ${nextHarnessJson},
+      ${editsMd},
+      ${editsJson},
+      ${nowIso}
+    )
+  `;
+
+  pruneStaleCustomToolHistory(sql, nextHarness);
+
+  return {
+    ok: true,
+    domain,
+    toolName: input.toolName,
+    previousVersion,
+    newVersion,
+    graduatedAt: nowIso,
+  };
 }

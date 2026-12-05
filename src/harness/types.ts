@@ -3,7 +3,8 @@ export type ToolName =
   | "read_input"
   | "load_skill"
   | "write_artifact"
-  | "submit_deliverable";
+  | "submit_deliverable"
+  | "run_custom_tool";
 
 export const VALID_TOOL_NAMES: readonly ToolName[] = [
   "list_inputs",
@@ -11,12 +12,28 @@ export const VALID_TOOL_NAMES: readonly ToolName[] = [
   "load_skill",
   "write_artifact",
   "submit_deliverable",
+  "run_custom_tool",
 ] as const;
 
 const VALID_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(VALID_TOOL_NAMES);
 
 export function isToolName(value: unknown): value is ToolName {
   return typeof value === "string" && VALID_TOOL_NAME_SET.has(value);
+}
+
+export const RESERVED_CUSTOM_TOOL_NAMES: readonly string[] = Object.freeze([
+  ...VALID_TOOL_NAMES,
+  "index",
+  "registry",
+  "types",
+] as const);
+
+const RESERVED_CUSTOM_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(
+  RESERVED_CUSTOM_TOOL_NAMES,
+);
+
+export function isReservedCustomToolName(name: string): boolean {
+  return RESERVED_CUSTOM_TOOL_NAME_SET.has(name);
 }
 
 export interface HarnessSkill {
@@ -48,10 +65,26 @@ export interface AfterToolHook {
 
 export type DeclarativeHook = BeforeFinishHook | AfterToolHook;
 
+export interface HarnessCustomTool {
+  readonly description: string;
+  readonly argsSchema: string;
+  readonly code: string;
+  readonly graduated?: boolean;
+}
+
 export interface HarnessTree {
   readonly system: string;
   readonly skills: Readonly<Record<string, HarnessSkill>>;
   readonly hooks: readonly DeclarativeHook[];
+  readonly customTools?: Readonly<Record<string, HarnessCustomTool>>;
+}
+
+export interface CustomToolPatchOp {
+  readonly op: "upsert" | "delete";
+  readonly name: string;
+  readonly description?: string;
+  readonly argsSchema?: string;
+  readonly code?: string;
 }
 
 export interface SkillPatchOp {
@@ -79,6 +112,7 @@ export interface HarnessPatch {
   readonly system?: string | null;
   readonly skillOps: readonly SkillPatchOp[];
   readonly hookOps: readonly HookPatchOp[];
+  readonly customToolOps?: readonly CustomToolPatchOp[];
 }
 
 export interface RunConfig {
@@ -121,6 +155,12 @@ export const HARNESS_LIMITS = {
   MAX_HOOK_REGEX_CHARS: 120,
   MAX_HOOK_ARRAY_ITEMS: 10,
   MAX_JSON_KEY_CHARS: 128,
+  MAX_CUSTOM_TOOLS: 8,
+  CUSTOM_TOOL_KEY_REGEX: /^[a-z0-9][a-z0-9_-]{0,47}$/,
+  MAX_CUSTOM_TOOL_DESCRIPTION_CHARS: 300,
+  MAX_CUSTOM_TOOL_ARGS_SCHEMA_CHARS: 1_000,
+  MAX_CUSTOM_TOOL_CODE_CHARS: 8_000,
+  MAX_CUSTOM_TOOLS_TOTAL_CHARS: 32_000,
   MAX_EDITS_MD_CHARS: 8_000,
   MAX_FILENAME_CHARS: 128,
 } as const;
@@ -143,6 +183,14 @@ export type HarnessValidationCode =
   | "INVALID_REGEX"
   | "UNSAFE_REGEX"
   | "HOOK_TEXT_TOO_LONG"
+  | "TOO_MANY_CUSTOM_TOOLS"
+  | "INVALID_CUSTOM_TOOL_KEY"
+  | "CUSTOM_TOOL_FIELD_EMPTY"
+  | "CUSTOM_TOOL_FIELD_TOO_LONG"
+  | "CUSTOM_TOOLS_TOTAL_TOO_LONG"
+  | "UNTRIGGERED_CUSTOM_TOOL"
+  | "INVALID_CUSTOM_TOOL_CODE"
+  | "UNSAFE_CUSTOM_TOOL_CODE"
   | "INVALID_PATCH_OP";
 
 export interface HarnessValidationIssue {

@@ -14,14 +14,17 @@ import (
 	"github.com/yharuto0917/simple-recursive-self-improvement-hraness-for-cloudflare/cli/internal/render"
 )
 
-// JSONPayload restricts WriteJSON to known Workers API response DTOs without using empty interfaces.
+// JSONPayload restricts WriteJSON to known Workers API and CLI response DTOs without using empty interfaces.
 type JSONPayload interface {
 	api.EnqueueTaskResponse |
 		api.RunListResponse |
 		api.RunDetailResponse |
 		api.HarnessResponse |
 		api.LibraryResponse |
-		api.DomainConfigResponse
+		api.DomainConfigResponse |
+		api.ToolCandidatesResponse |
+		api.MarkToolGraduatedResponse |
+		ToolGraduateResult
 }
 
 // WriteJSON encodes value as indented JSON to w without HTML escaping.
@@ -361,6 +364,41 @@ func FormatHarness(
 		}
 	}
 
+	toolNames := make([]string, 0, len(cur.Harness.CustomTools))
+	toolsTotalChars := 0
+	for name, tool := range cur.Harness.CustomTools {
+		toolNames = append(toolNames, name)
+		toolsTotalChars += api.UTF16Len(tool.Description) + api.UTF16Len(tool.ArgsSchema) + api.UTF16Len(tool.Code)
+	}
+	sort.Strings(toolNames)
+	fmt.Fprintf(
+		&buf,
+		"\n%s (%d / %d tools, %s / %s chars)\n",
+		theme.SectionTitle.Render("Custom Tools"),
+		len(toolNames),
+		api.MaxCustomTools,
+		render.FormatInt(toolsTotalChars),
+		render.FormatInt(api.MaxCustomToolsTotalChars),
+	)
+	if len(toolNames) == 0 {
+		fmt.Fprintln(&buf, "  "+theme.Muted.Render("(none)"))
+	} else {
+		for _, name := range toolNames {
+			tool := cur.Harness.CustomTools[name]
+			toolChars := api.UTF16Len(tool.Description) + api.UTF16Len(tool.ArgsSchema) + api.UTF16Len(tool.Code)
+			badge := ""
+			if tool.Graduated {
+				badge = " [graduated]"
+			}
+			fmt.Fprintf(&buf, "  - %s%s (%s chars): %s\n", name, badge, render.FormatInt(toolChars), render.SingleLine(tool.Description))
+			if includeHarness && strings.TrimSpace(tool.Code) != "" {
+				for _, line := range strings.Split(strings.TrimRight(tool.Code, "\n"), "\n") {
+					fmt.Fprintf(&buf, "      %s\n", line)
+				}
+			}
+		}
+	}
+
 	fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Version History"))
 	if len(resp.Versions) == 0 {
 		fmt.Fprintln(&buf, "  "+theme.Muted.Render("No version history available."))
@@ -380,10 +418,11 @@ func FormatHarness(
 				harnessSummary := "-"
 				if v.Harness != nil {
 					harnessSummary = fmt.Sprintf(
-						"sys:%d skills:%d hooks:%d",
+						"sys:%d skills:%d hooks:%d tools:%d",
 						api.UTF16Len(v.Harness.System),
 						len(v.Harness.Skills),
 						len(v.Harness.Hooks),
+						len(v.Harness.CustomTools),
 					)
 				}
 				fmt.Fprintf(
@@ -509,6 +548,110 @@ func FormatDomainConfig(w io.Writer, resp api.DomainConfigResponse, theme render
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatToolCandidates renders graduation candidates in a tabular overview.
+func FormatToolCandidates(w io.Writer, resp api.ToolCandidatesResponse, theme render.Theme) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s (%d candidates)\n", theme.Title.Render("Tool Graduation Candidates:"), resp.Domain, len(resp.Candidates))
+	if len(resp.Candidates) == 0 {
+		fmt.Fprintln(&buf, theme.Muted.Render("No graduation candidates found."))
+		_, err := w.Write(buf.Bytes())
+		return err
+	}
+
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TOOL\tSUCCESS\tFAIL\tRATE\tAVG MS\tHELPED\tSAMPLES\tCODE HASH")
+	for _, cand := range resp.Candidates {
+		rate := "-"
+		if cand.Stats.TotalCalls > 0 {
+			rate = render.FormatPercent(float64(cand.Stats.SuccessCalls) / float64(cand.Stats.TotalCalls))
+		}
+		shortHash := cand.CodeHash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		fmt.Fprintf(
+			tw,
+			"%s\t%d\t%d\t%s\t%.1f\t%d\t%d\t%s\n",
+			cand.Name,
+			cand.Stats.SuccessCalls,
+			cand.Stats.FailureCalls,
+			rate,
+			cand.Stats.AvgDurationMs,
+			cand.Stats.HelpedRuns,
+			len(cand.Samples),
+			shortHash,
+		)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatToolGraduateResult renders generated static tool files (or dry-run previews) and optional PR info.
+func FormatToolGraduateResult(w io.Writer, res ToolGraduateResult, theme render.Theme) error {
+	var buf bytes.Buffer
+	header := "Graduated Tool:"
+	if res.DryRun {
+		header = "Graduate Tool Preview (dry-run):"
+	}
+	fmt.Fprintf(&buf, "%s %s (domain=%s, codeHash=%s)\n", theme.Title.Render(header), res.ToolName, res.Domain, res.CodeHash)
+	if res.IncludeSamples {
+		fmt.Fprintf(&buf, "  %-16s %d included, %d skipped (%d redacted)\n", "Samples:", res.IncludedSamples, res.SkippedSamples, res.RedactedSamples)
+	} else {
+		fmt.Fprintf(&buf, "  %-16s %s\n", "Samples:", "omitted by default (pass --include-samples after reviewing data)")
+	}
+	if res.Branch != "" {
+		fmt.Fprintf(&buf, "  %-16s %s (base: %s)\n", "Branch:", res.Branch, res.BaseBranch)
+		if res.GeneratedTestsRan {
+			fmt.Fprintf(&buf, "  %-16s %s\n", "Verification:", "full npm run check (including Vitest tests)")
+		} else {
+			fmt.Fprintf(&buf, "  %-16s %s\n", "Verification:", "static checks only (Biome + tsc; all Vitest execution deferred to human review + CI)")
+		}
+	}
+	if res.PRURL != "" {
+		fmt.Fprintf(&buf, "  %-16s %s\n", "Pull Request:", res.PRURL)
+	}
+
+	if res.DryRun {
+		for _, f := range res.Files {
+			fmt.Fprintf(&buf, "\n%s %s\n", theme.SectionTitle.Render("---"), f.Path)
+			fmt.Fprint(&buf, f.Content)
+			if !strings.HasSuffix(f.Content, "\n") {
+				fmt.Fprintln(&buf)
+			}
+		}
+	} else {
+		fmt.Fprintf(&buf, "\n%s\n", theme.SectionTitle.Render("Generated / Updated Files"))
+		for _, f := range res.Files {
+			fmt.Fprintf(&buf, "  - %s\n", f.Path)
+		}
+		if res.PRURL == "" {
+			fmt.Fprintf(&buf, "\n%s\n", theme.Muted.Render("Next: run `npm run check`, review changes, open a PR, deploy, then run `cf-rsi-harness tools mark-graduated "+res.ToolName+"`."))
+		}
+	}
+
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// FormatMarkGraduated renders the DO synchronization result after tool graduation.
+func FormatMarkGraduated(w io.Writer, resp api.MarkToolGraduatedResponse, keptCustomTool bool, theme render.Theme) error {
+	var buf bytes.Buffer
+	action := "removed from customTools"
+	if keptCustomTool {
+		action = "flagged graduated=true (kept in customTools)"
+	}
+	fmt.Fprintf(&buf, "%s %s\n", theme.Title.Render("Marked Tool Graduated:"), resp.ToolName)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Domain:", resp.Domain)
+	fmt.Fprintf(&buf, "  %-16s v%d -> v%d\n", "Harness Ver:", resp.PreviousVersion, resp.NewVersion)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Action:", action)
+	fmt.Fprintf(&buf, "  %-16s %s\n", "Graduated At:", render.FormatTimestamp(resp.GraduatedAt))
 	_, err := w.Write(buf.Bytes())
 	return err
 }

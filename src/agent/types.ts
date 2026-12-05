@@ -1,4 +1,4 @@
-import type { RolloutResult } from "../executor";
+import type { CustomToolInvocationRecord, RolloutResult } from "../executor/types";
 import type {
   HarnessChange,
   HarnessDiff,
@@ -105,6 +105,7 @@ export interface CommitRunResultPayload {
   readonly reflection: ReflectOutput | null;
   readonly libraryAction: LibraryAction;
   readonly libraryEntry: LibraryEntryInput | null;
+  readonly customToolInvocations?: readonly CustomToolInvocationRecord[];
 }
 
 export interface CommitRunAck {
@@ -231,6 +232,70 @@ export interface DomainConfigResponse {
   readonly updatedAt: string | null;
 }
 
+export interface CustomToolCandidateStats {
+  readonly totalCalls: number;
+  readonly successCalls: number;
+  readonly failureCalls: number;
+  readonly avgDurationMs: number;
+  readonly helpedRuns: number;
+}
+
+export interface CustomToolInvocationSample {
+  readonly argsJson: string;
+  readonly outputJson: string;
+  readonly runId: string;
+  readonly createdAt: string;
+  readonly inputs?: Readonly<Record<string, string>>;
+}
+
+export interface CustomToolCandidate {
+  readonly name: string;
+  readonly description: string;
+  readonly argsSchema: string;
+  readonly code: string;
+  readonly codeHash: string;
+  readonly stats: CustomToolCandidateStats;
+  readonly samples: readonly CustomToolInvocationSample[];
+}
+
+export interface GetToolCandidatesOptions {
+  readonly minSuccesses?: number;
+  readonly maxFailureRate?: number;
+}
+
+export interface GetToolCandidatesResponse {
+  readonly domain: string;
+  readonly candidates: readonly CustomToolCandidate[];
+}
+
+export interface MarkToolGraduatedInput {
+  readonly toolName: string;
+  readonly expectedCodeHash: string;
+  readonly prUrl?: string;
+  readonly removeFromCustomTools?: boolean;
+}
+
+export type MarkToolGraduatedFailureReason =
+  | "tool_not_found"
+  | "code_hash_mismatch"
+  | "run_in_progress"
+  | "already_graduated";
+
+export type MarkToolGraduatedResult =
+  | {
+      readonly ok: true;
+      readonly domain: string;
+      readonly toolName: string;
+      readonly previousVersion: number;
+      readonly newVersion: number;
+      readonly graduatedAt: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: MarkToolGraduatedFailureReason;
+      readonly message: string;
+    };
+
 export interface ReconcileActiveRunPayload {
   readonly runId?: string;
 }
@@ -253,6 +318,14 @@ export const AGENT_CONSTANTS = Object.freeze({
   MIN_LIBRARY_LIMIT: 1,
   MAX_LIBRARY_LIMIT: 200,
   EXECUTION_CONTEXT_LIBRARY_LIMIT: 10,
+  DEFAULT_MIN_SUCCESSES: 3,
+  MIN_SUCCESSES_MIN: 1,
+  MIN_SUCCESSES_MAX: 100,
+  DEFAULT_MAX_FAILURE_RATE: 0.2,
+  MAX_INVOCATIONS_PER_TOOL_HASH: 50,
+  MAX_CANDIDATE_SAMPLES: 5,
+  MAX_CANDIDATE_SAMPLE_JSON_CHARS: 4_000,
+  MAX_CANDIDATE_SAMPLE_INPUTS_CHARS: 32_000,
 } as const);
 
 export const RUN_STATUSES: readonly RunStatus[] = Object.freeze([
@@ -385,6 +458,34 @@ export interface RunDetailRow extends RunSummaryRow {
 export interface RunStepRow {
   readonly step_name: string;
   readonly payload_json: string;
+  readonly created_at: string;
+}
+
+export interface CustomToolInvocationAggRow {
+  readonly total_calls: number;
+  readonly success_calls: number;
+  readonly failure_calls: number;
+  readonly avg_duration_ms: number | null;
+}
+
+export interface CustomToolStatsRow {
+  readonly total_calls: number;
+  readonly success_calls: number;
+  readonly failure_calls: number;
+  readonly total_duration_ms: number;
+}
+
+export interface CustomToolInvocationSampleRow {
+  readonly run_id: string;
+  readonly args_json: string;
+  readonly output_json: string | null;
+  readonly created_at: string;
+}
+
+export interface CompletedRunReflectionRow {
+  readonly seq: number;
+  readonly run_id: string;
+  readonly reflection_json: string | null;
   readonly created_at: string;
 }
 
